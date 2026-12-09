@@ -22,3 +22,7 @@ Thumbs.db
 
 # Private local research and device configuration
 .meta/
+
+# Python
+__pycache__/
+*.pyc

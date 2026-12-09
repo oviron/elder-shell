@@ -1,6 +1,7 @@
 package io.github.oviron.eldershell
 
 import android.Manifest
+import android.app.ActivityManager
 import android.app.ActivityOptions
 import android.app.Notification
 import android.app.PendingIntent
@@ -12,6 +13,8 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.Parcelable
+import android.os.Process
+import android.util.AtomicFile
 import android.util.Log
 import android.provider.ContactsContract
 import android.provider.Telephony
@@ -24,28 +27,79 @@ import android.telecom.TelecomManager
 import io.github.oviron.eldershell.dpc.PolicyManager
 import java.time.LocalDate
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.flow.MutableStateFlow
 
 internal enum class ScreeningDecision { ALLOW, WARN, BLOCK, REJECT }
 
+internal enum class NumberKind {
+    /** Russian +7 number (+7 followed by 10 digits, not a Kazakhstan range). */
+    RU,
+    /** Short/service number without a country code, 3–6 digits (e.g. 900, 0611). Treated as local. */
+    SHORT,
+    /** Kazakhstan shares country code +7: ranges +7 0xx, +7 6xx, +7 7xx. Foreign for screening. */
+    KZ,
+    /** Any other valid E.164 number. */
+    FOREIGN,
+    /** Digits that fit none of the above (malformed +7, 7–9 or 12+ digits without "+"). */
+    OTHER
+}
+
+/** [number] is E.164 ("+7…") for RU/KZ/FOREIGN and plain digits for SHORT/OTHER. */
+internal data class ParsedNumber(val number: String, val kind: NumberKind)
+
+private val kazakhstanRanges = setOf('0', '6', '7')
+
+/**
+ * Parses a presented caller number in the Russian local context. Returns null when nothing usable is
+ * presented (no digits), which the policy treats as a hidden number.
+ */
+internal fun parseNumber(raw: String?): ParsedNumber? {
+    if (raw == null) return null
+    val trimmed = raw.trim()
+    val plus = trimmed.startsWith("+")
+    val digits = trimmed.filter { it in '0'..'9' }
+    if (digits.isEmpty()) return null
+    if (!plus) {
+        return when {
+            digits.length in 3..6 -> ParsedNumber(digits, NumberKind.SHORT)
+            digits.length == 11 && (digits[0] == '8' || digits[0] == '7') -> classifyE164("+7" + digits.drop(1))
+            digits.length == 10 -> classifyE164("+7$digits")
+            else -> ParsedNumber(digits, NumberKind.OTHER)
+        }
+    }
+    return classifyE164("+$digits")
+}
+
+private fun classifyE164(number: String): ParsedNumber = when {
+    !numberPattern.matches(number) -> ParsedNumber(number.drop(1), NumberKind.OTHER)
+    number.startsWith("+7") && number.length != 12 -> ParsedNumber(number.drop(1), NumberKind.OTHER)
+    number.startsWith("+7") && number[2] in kazakhstanRanges -> ParsedNumber(number, NumberKind.KZ)
+    number.startsWith("+7") -> ParsedNumber(number, NumberKind.RU)
+    else -> ParsedNumber(number, NumberKind.FOREIGN)
+}
+
+/** Canonical form for trusted-number and contact lookups, or null for a hidden number. */
+internal fun normalizeNumber(raw: String): String? = parseNumber(raw)?.number
+
 internal object CallScreeningPolicy {
-    fun decide(presentedNumber: String?, trusted: Boolean, window: Boolean): ScreeningDecision = when {
-        trusted && presentedNumber != null -> ScreeningDecision.ALLOW
-        presentedNumber?.startsWith("+7") == true ->
+    /**
+     * - hidden (null) → REJECT;
+     * - trusted (allow list / contact) → ALLOW, whatever the country;
+     * - RU and SHORT (local) → BLOCK silently, or WARN (pass with a red banner) inside the wait window;
+     * - KZ, FOREIGN and malformed → REJECT, the wait window does not apply to them.
+     */
+    fun decide(number: ParsedNumber?, trusted: Boolean, window: Boolean): ScreeningDecision = when {
+        number == null -> ScreeningDecision.REJECT
+        trusted -> ScreeningDecision.ALLOW
+        number.kind == NumberKind.RU || number.kind == NumberKind.SHORT ->
             if (window) ScreeningDecision.WARN else ScreeningDecision.BLOCK
         else -> ScreeningDecision.REJECT
     }
-}
 
-internal fun normalizeNumber(raw: String): String? {
-    val cleaned = raw.filter { it in '0'..'9' || it == '+' }
-    val canonical = when {
-        cleaned.length == 11 && cleaned.startsWith("8") -> "+7" + cleaned.drop(1)
-        cleaned.length == 11 && cleaned.startsWith("7") -> "+$cleaned"
-        else -> cleaned
-    }
-    return canonical.takeIf(numberPattern::matches)
+    /** Telemetry reason for a screened call; never contains the number itself. */
+    fun reason(number: ParsedNumber?): String = number?.kind?.name?.lowercase() ?: "hidden"
 }
 
 internal class WaitCallWindow(private val context: Context) {
@@ -71,40 +125,56 @@ internal class WaitCallWindow(private val context: Context) {
 class ElderCallScreeningService : CallScreeningService() {
     private val worker = Executors.newSingleThreadExecutor()
     private val handler = Handler(Looper.getMainLooper())
+    @Volatile private var destroyed = false
+
+    /** Queued work (telemetry) finishes after onDestroy; submissions after shutdown are dropped, not thrown. */
+    private fun background(task: () -> Unit) {
+        try {
+            worker.execute(task)
+        } catch (_: RejectedExecutionException) {
+            Log.w("ElderScreening", "Background task dropped after shutdown")
+        }
+    }
 
     override fun onScreenCall(details: Call.Details) {
         if (details.callDirection != Call.Details.DIRECTION_INCOMING) return
         val completed = AtomicBoolean()
-        fun respond(decision: ScreeningDecision) {
-            if (!completed.compareAndSet(false, true)) return
+        fun respond(decision: ScreeningDecision, reason: String) {
+            if (destroyed || !completed.compareAndSet(false, true)) return
             val blocked = decision in setOf(ScreeningDecision.BLOCK, ScreeningDecision.REJECT)
             respondToCall(details, CallResponse.Builder().setDisallowCall(blocked)
                 .setRejectCall(decision == ScreeningDecision.REJECT).build())
+            val meta = mapOf("reason" to reason, "decision" to decision.name.lowercase())
             when (decision) {
-                ScreeningDecision.BLOCK, ScreeningDecision.REJECT -> worker.execute { TelemetryQueue(this).add("UNKNOWN_CALL_BLOCKED") }
+                ScreeningDecision.BLOCK, ScreeningDecision.REJECT ->
+                    background { TelemetryQueue(this).add("UNKNOWN_CALL_BLOCKED", meta) }
                 ScreeningDecision.WARN -> {
                     CallCards.warningUntil = System.currentTimeMillis() + 90_000
-                    worker.execute { TelemetryQueue(this).add("WAIT_CALL_PASSED") }
+                    background { TelemetryQueue(this).add("WAIT_CALL_PASSED", meta) }
                 }
                 else -> Unit
             }
         }
-        val fallback = Runnable { respond(ScreeningDecision.ALLOW) }
+        val fallback = Runnable { respond(ScreeningDecision.ALLOW, "timeout") }
         handler.postDelayed(fallback, 4000)
-        worker.execute {
-            val decision = runCatching {
+        background {
+            val (decision, reason) = runCatching {
                 val settings = ConfigStore(this).current().antiFraud
-                if (!settings.callScreeningEnabled || !PolicyManager(this).isOwner) return@runCatching ScreeningDecision.ALLOW
+                if (!settings.callScreeningEnabled || !PolicyManager(this).isOwner) {
+                    return@runCatching ScreeningDecision.ALLOW to "disabled"
+                }
                 val handle = details.handle
                 val number = handle?.schemeSpecificPart
                     ?.takeIf { handle.scheme == PhoneAccount.SCHEME_TEL && details.handlePresentation == TelecomManager.PRESENTATION_ALLOWED }
-                    ?.let(::normalizeNumber)
-                val trusted = number != null && (number in settings.trustedNumbers || knownContact(number))
-                CallScreeningPolicy.decide(number, trusted, WaitCallWindow(this).active(settings))
-            }.getOrDefault(ScreeningDecision.ALLOW)
+                    ?.let(::parseNumber)
+                val trusted = number != null &&
+                    (number.number in settings.trustedNumbers || knownContact(number.number))
+                CallScreeningPolicy.decide(number, trusted, WaitCallWindow(this).active(settings)) to
+                    CallScreeningPolicy.reason(number)
+            }.getOrDefault(ScreeningDecision.ALLOW to "error")
             handler.post {
                 handler.removeCallbacks(fallback)
-                respond(decision)
+                respond(decision, reason)
             }
         }
     }
@@ -117,8 +187,10 @@ class ElderCallScreeningService : CallScreeningService() {
     }
 
     override fun onDestroy() {
+        destroyed = true
         handler.removeCallbacksAndMessages(null)
-        worker.shutdownNow()
+        // shutdown(), not shutdownNow(): let already queued telemetry writes complete.
+        worker.shutdown()
         super.onDestroy()
     }
 }
@@ -133,6 +205,16 @@ internal object SmsOtpDetector {
     fun matches(text: String): Boolean = hint.containsMatchIn(text) && digits.containsMatchIn(text)
 }
 
+/**
+ * Coarse sender category for telemetry. The sender itself is not sent: a notification title may be a
+ * contact name or a private phone number, which cannot be told apart from a bank's alphanumeric ID.
+ */
+internal fun smsSenderKind(title: String?): String = when {
+    title.isNullOrBlank() -> "unknown"
+    title.all { it.isDigit() || it in "+-() " } -> "numeric"
+    else -> "named"
+}
+
 internal data class CallCard(
     val key: String, val name: String, val answer: PendingIntent, val decline: PendingIntent, val warning: Boolean,
     val icon: android.graphics.drawable.Icon?
@@ -144,18 +226,63 @@ internal object CallCards {
     @Volatile var warningUntil = 0L
 }
 
+/**
+ * Real connection state of [ElderNotificationListenerService], shared with :svc for the heartbeat.
+ *
+ * The listener runs in the main process, the heartbeat in :svc, so the state lives in a small file that
+ * is re-read on every check (SharedPreferences would be cached per process). The file records the pid of
+ * the listener's process: if that process died without onListenerDisconnected (crash, kill), the pid is
+ * no longer alive and the listener is reported as disconnected instead of a stale "connected".
+ */
+internal object NlsState {
+    private const val FILE = "nls.state"
+    private const val TMP_FILE = "nls.state.tmp"
+    private const val LEGACY_FILE = "nls.connected"
+
+    private fun stateFile(context: Context) = context.createDeviceProtectedStorageContext().filesDir.resolve(FILE)
+
+    fun markConnected(context: Context, connected: Boolean, pid: Int = Process.myPid()) {
+        runCatching {
+            val dir = context.createDeviceProtectedStorageContext().filesDir
+            dir.resolve(LEGACY_FILE).delete()
+            val tmp = dir.resolve(TMP_FILE)
+            val target = dir.resolve(FILE)
+            tmp.writeText(if (connected) "1:$pid" else "0")
+            if (!tmp.renameTo(target)) {
+                java.nio.file.Files.move(
+                    tmp.toPath(),
+                    target.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE
+                )
+            }
+        }.onFailure { Log.w("ElderNls", "Listener state not persisted") }
+    }
+
+    fun isConnected(context: Context, alivePids: Set<Int> = ownAlivePids(context)): Boolean = runCatching {
+        val state = stateFile(context).readText().trim()
+        state.startsWith("1:") && state.removePrefix("1:").toInt() in alivePids
+    }.getOrDefault(false)
+
+    private fun ownAlivePids(context: Context): Set<Int> =
+        context.getSystemService(ActivityManager::class.java)?.runningAppProcesses.orEmpty()
+            .filter { it.processName == context.packageName }
+            .map { it.pid }
+            .toSet()
+}
+
 class ElderNotificationListenerService : NotificationListenerService() {
     private val alerts = mutableMapOf<String, Long>()
 
     override fun onListenerConnected() {
-        runCatching { createDeviceProtectedStorageContext().filesDir.resolve("nls.connected").writeText("connected") }
+        NlsState.markConnected(this, connected = true)
         val active: Array<out StatusBarNotification> =
             runCatching { activeNotifications.orEmpty() }.getOrNull() ?: emptyArray<StatusBarNotification>()
         active.forEach(::onNotificationPosted)
     }
 
     override fun onListenerDisconnected() {
-        runCatching { createDeviceProtectedStorageContext().filesDir.resolve("nls.connected").delete() }
+        NlsState.markConnected(this, connected = false)
         CallCards.calls.value = emptyList()
         CallCards.otp.value = 0
         alerts.clear()
@@ -206,7 +333,10 @@ class ElderNotificationListenerService : NotificationListenerService() {
             if (SmsOtpDetector.matches(text.toString()) && alerts[sbn.key] != messageAt) {
                 alerts[sbn.key] = messageAt
                 CallCards.otp.value = System.currentTimeMillis()
-                TelemetryQueue(this).add("SMS_CODE_ALERT_SHOWN")
+                // Fact of the alert only: no SMS text, code, sender name or number (CONFIG-AND-TELEMETRY §3).
+                val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()
+                TelemetryQueue(this).add("SMS_CODE_ALERT_SHOWN",
+                    mapOf("channel" to "sms", "senderKind" to smsSenderKind(title)))
                 openOverlay()
             }
         }

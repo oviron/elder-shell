@@ -18,6 +18,7 @@ import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteDatabaseLockedException
 import android.database.sqlite.SQLiteOpenHelper
 import android.media.AudioManager
 import android.net.ConnectivityManager
@@ -28,7 +29,16 @@ import android.os.IBinder
 import android.provider.Settings
 import android.telecom.TelecomManager
 import android.util.Log
+import androidx.work.Constraints
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.PeriodicWorkRequest
+import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.Worker
+import androidx.work.WorkerParameters
 import io.github.oviron.eldershell.dpc.PolicyManager
+import java.util.concurrent.TimeUnit
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
@@ -50,21 +60,55 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 
 @Serializable
-internal data class TelemetryEvent(val eventType: String, val timestampEpochMs: Long)
+internal data class TelemetryEvent(
+    val eventType: String,
+    val timestampEpochMs: Long,
+    val meta: Map<String, String> = emptyMap()
+)
 
+/**
+ * Event metadata is restricted to short technical values: never SMS/notification text, codes, phone
+ * numbers or names (CONFIG-AND-TELEMETRY-SPEC §3). Invalid entries are dropped, not truncated.
+ */
+internal fun sanitizeMeta(meta: Map<String, String>): Map<String, String> = meta.entries
+    .filter { (key, value) -> metaKeyPattern.matches(key) && value.length <= 64 && value.none(Char::isISOControl) }
+    .take(8)
+    .associate { it.key to it.value }
+
+private val metaKeyPattern = Regex("[A-Za-z][A-Za-z0-9_]{0,31}")
+
+/** Runs [block], retrying up to [attempts] times with a short back-off while another process holds the DB lock. */
+internal fun <T> retryOnDatabaseLock(attempts: Int = 3, backoffMs: Long = 50, block: () -> T): T {
+    var attempt = 1
+    while (true) {
+        try {
+            return block()
+        } catch (error: SQLiteDatabaseLockedException) {
+            if (attempt >= attempts) throw error
+            Thread.sleep(backoffMs * attempt)
+            attempt++
+        }
+    }
+}
+
+/** Shared by the main process (UI, NLS, call screening) and :svc (heartbeat); hence the lock retries. */
 internal class TelemetryQueue(context: Context) : SQLiteOpenHelper(
-    context.createDeviceProtectedStorageContext(), "elder-events.db", null, 1
+    context.createDeviceProtectedStorageContext(), "elder-events.db", null, 2
 ) {
     override fun onCreate(db: SQLiteDatabase) {
-        db.execSQL("CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL, created INTEGER NOT NULL)")
+        db.execSQL("CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL, " +
+            "created INTEGER NOT NULL, meta TEXT)")
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) db.execSQL("ALTER TABLE events ADD COLUMN meta TEXT")
+    }
 
-    fun add(type: String) {
+    fun add(type: String, meta: Map<String, String> = emptyMap()) {
         try {
             require(type in eventTypes)
-            insert(writableDatabase, type, System.currentTimeMillis())
+            val encoded = sanitizeMeta(meta).takeIf { it.isNotEmpty() }?.let { configJson.encodeToString(it) }
+            retryOnDatabaseLock { insert(writableDatabase, type, System.currentTimeMillis(), encoded) }
         } catch (_: RuntimeException) {
             Log.w("ElderSync", "Telemetry event could not be queued")
         } finally {
@@ -72,24 +116,31 @@ internal class TelemetryQueue(context: Context) : SQLiteOpenHelper(
         }
     }
 
-    fun batch(): List<Pair<Long, TelemetryEvent>> = readableDatabase.rawQuery(
-        "SELECT id, type, created FROM events ORDER BY id LIMIT 100", null
-    ).use { cursor ->
-        buildList {
-            while (cursor.moveToNext()) add(cursor.getLong(0) to TelemetryEvent(cursor.getString(1), cursor.getLong(2)))
+    fun batch(): List<Pair<Long, TelemetryEvent>> = retryOnDatabaseLock {
+        readableDatabase.rawQuery("SELECT id, type, created, meta FROM events ORDER BY id LIMIT 100", null).use { cursor ->
+            buildList {
+                while (cursor.moveToNext()) {
+                    val meta = if (cursor.isNull(3)) emptyMap() else decodeMeta(cursor.getString(3))
+                    add(cursor.getLong(0) to TelemetryEvent(cursor.getString(1), cursor.getLong(2), meta))
+                }
+            }
         }
     }
 
     fun acknowledge(lastId: Long) {
-        writableDatabase.delete("events", "id <= ?", arrayOf(lastId.toString()))
+        retryOnDatabaseLock { writableDatabase.delete("events", "id <= ?", arrayOf(lastId.toString())) }
     }
 
-    private fun insert(db: SQLiteDatabase, type: String, now: Long) {
+    private fun decodeMeta(encoded: String): Map<String, String> =
+        runCatching { sanitizeMeta(configJson.decodeFromString<Map<String, String>>(encoded)) }.getOrDefault(emptyMap())
+
+    private fun insert(db: SQLiteDatabase, type: String, now: Long, meta: String?) {
         db.beginTransaction()
         try {
             db.insertOrThrow("events", null, ContentValues().apply {
                 put("type", type)
                 put("created", now)
+                put("meta", meta)
             })
             db.execSQL("DELETE FROM events WHERE id <= (SELECT max(id) - 1000 FROM events)")
             db.setTransactionSuccessful()
@@ -352,12 +403,12 @@ class SyncAndTelemetryService : Service() {
                 val update = store.update(response.body, response.signature)
                 config = update.config
                 if (update.changed) {
-                    TelemetryQueue(this).add("CONFIG_APPLIED")
+                    TelemetryQueue(this).add("CONFIG_APPLIED", mapOf("configVersion" to update.config.version.toString()))
                     sendBroadcast(Intent(this, PolicyRefreshReceiver::class.java))
                 }
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
-                TelemetryQueue(this).add("CONFIG_REJECTED")
+                TelemetryQueue(this).add("CONFIG_REJECTED", mapOf("reason" to error.javaClass.simpleName))
             }
         }
         config.tiles.filter { it.photoUrl.isNotEmpty() }.forEach { tile ->
@@ -431,12 +482,11 @@ class SyncAndTelemetryService : Service() {
             val versions = versionNames.distinct().mapNotNull { name ->
                 runCatching { name to pm.getPackageInfo(name, PackageManager.PackageInfoFlags.of(0)).longVersionCode }.getOrNull()
             }.toMap()
-            val recent = createDeviceProtectedStorageContext().filesDir.resolve("nls.connected").lastModified()
             val packet = Heartbeat(deviceId(), now, batteryPercent = battery.percent, isCharging = battery.charging,
                 ringerMode = ringer, dndFilter = dnd, lockTaskState = task, isDefaultHome = home?.packageName == packageName,
                 isDeviceOwner = PolicyManager(this).isOwner,
-                nlsConnected = recent > 0 && notifications.isNotificationListenerAccessGranted(
-                    ComponentName(this, ElderNotificationListenerService::class.java)),
+                nlsConnected = notifications.isNotificationListenerAccessGranted(
+                    ComponentName(this, ElderNotificationListenerService::class.java)) && NlsState.isConnected(this),
                 callScreeningHeld = roles.isRoleHeld(RoleManager.ROLE_CALL_SCREENING), networkType = network,
                 configVersion = config.version, appVersions = versions, events = pending.map { it.second })
             post(endpoint, config.telemetry.authToken, configJson.encodeToString(packet))
@@ -472,11 +522,46 @@ class SyncAndTelemetryService : Service() {
     companion object {
         private const val CHANNEL_ID = "elder_sync"
 
+        /**
+         * Single entry point to the sync path, which always runs in :svc. Starting a foreground service
+         * from the background is allowed because Device Owner apps are exempt from FGS start restrictions.
+         */
         fun start(context: Context, manual: Boolean = false) {
             if (!PolicyManager(context).isOwner) return
             val intent = Intent(context, SyncAndTelemetryService::class.java).putExtra("manual", manual)
             runCatching { context.startForegroundService(intent) }
                 .onFailure { Log.w("ElderSync", "Foreground start unavailable") }
+        }
+    }
+}
+
+/**
+ * Wakes :svc through Doze. The service loop itself is only a coroutine timer, which stops while the
+ * device sleeps; JobScheduler (via WorkManager) runs this in Doze maintenance windows with network.
+ * The worker does no sync work itself (it runs in the main process): it only sends a manual request to
+ * [SyncAndTelemetryService], keeping one sync path in :svc.
+ */
+class SyncWakeWorker(context: Context, params: WorkerParameters) : Worker(context, params) {
+    override fun doWork(): Result {
+        if (!PolicyManager(applicationContext).isOwner) return Result.success()
+        SyncAndTelemetryService.start(applicationContext, manual = true)
+        return Result.success()
+    }
+
+    companion object {
+        private const val UNIQUE_NAME = "elder-sync-wake"
+
+        fun request(): PeriodicWorkRequest =
+            PeriodicWorkRequestBuilder<SyncWakeWorker>(15, TimeUnit.MINUTES)
+                .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+                .build()
+
+        /** Idempotent (KEEP); requires an unlocked user because WorkManager stores jobs in CE storage. */
+        fun schedule(context: Context) {
+            runCatching {
+                WorkManager.getInstance(context.applicationContext)
+                    .enqueueUniquePeriodicWork(UNIQUE_NAME, ExistingPeriodicWorkPolicy.KEEP, request())
+            }.onFailure { Log.w("ElderSync", "Periodic wake-up could not be scheduled") }
         }
     }
 }

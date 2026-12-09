@@ -2,8 +2,11 @@ package io.github.oviron.eldershell
 
 import android.app.AlarmManager
 import android.app.Application
+import android.app.NotificationManager
 import android.app.PendingIntent
+import android.app.role.RoleManager
 import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.os.SystemClock
@@ -15,7 +18,7 @@ class ElderApplication : Application() {
         if (getProcessName() != packageName) return
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, error ->
-            runCatching { CrashGuard(this).record() }
+            runCatching { CrashGuard(this).record(error) }
             previous?.uncaughtException(thread, error)
         }
     }
@@ -27,11 +30,24 @@ class BootReceiver : BroadcastReceiver() {
         if (!policy.isOwner) return
         policy.apply(boot = intent.action != Intent.ACTION_MY_PACKAGE_REPLACED)
         if (intent.action != Intent.ACTION_LOCKED_BOOT_COMPLETED) {
-            TelemetryQueue(context).add("BOOT_SELF_CHECK")
+            TelemetryQueue(context).add("BOOT_SELF_CHECK", bootSelfCheck(context, intent.action))
             SyncAndTelemetryService.start(context)
+            SyncWakeWorker.schedule(context)
         }
         launchHome(context)
     }
+
+    private fun bootSelfCheck(context: Context, action: String?): Map<String, String> = runCatching {
+        val roles = context.getSystemService(RoleManager::class.java)
+        val notifications = context.getSystemService(NotificationManager::class.java)
+        mapOf(
+            "trigger" to if (action == Intent.ACTION_MY_PACKAGE_REPLACED) "update" else "boot",
+            "isDeviceOwner" to PolicyManager(context).isOwner.toString(),
+            "callScreeningHeld" to roles.isRoleHeld(RoleManager.ROLE_CALL_SCREENING).toString(),
+            "nlsGranted" to notifications.isNotificationListenerAccessGranted(
+                ComponentName(context, ElderNotificationListenerService::class.java)).toString()
+        )
+    }.getOrDefault(emptyMap())
 }
 
 internal fun launchHome(context: Context) {
@@ -58,12 +74,19 @@ internal class CrashGuard(private val context: Context) {
         if (prefs.getInt("count", 0) != 0) prefs.edit().putInt("count", 0).apply()
     }
 
-    fun record() {
+    fun record(error: Throwable? = null) {
         val now = System.currentTimeMillis()
         val previous = prefs.getLong("last", 0)
         val count = if (now - previous in 0..120_000L) prefs.getInt("count", 0) + 1 else 1
         prefs.edit().putLong("last", now).putInt("count", count).commit()
-        TelemetryQueue(context).add("CRASH_RECOVERY")
+        // Only the exception class and the top app frame: messages may contain user data.
+        val meta = buildMap<String, String> {
+            put("crashCount", count.toString())
+            error?.let { put("exception", it.javaClass.name.takeLast(64)) }
+            error?.stackTrace?.firstOrNull { it.className.startsWith("io.github.oviron.eldershell") }
+                ?.let { put("frame", "${it.className.substringAfterLast('.')}.${it.methodName}:${it.lineNumber}".take(64)) }
+        }
+        TelemetryQueue(context).add("CRASH_RECOVERY", meta)
         val restart = PendingIntent.getBroadcast(
             context, 0, Intent(context, CrashRecoveryReceiver::class.java), PendingIntent.FLAG_IMMUTABLE
         )

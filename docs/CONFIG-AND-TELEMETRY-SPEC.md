@@ -4,7 +4,7 @@
 
 Конфиг хранится локально в защищённом хранилище приложения и периодически обновляется по HTTPS.
 При каждой загрузке проверяется:
-1. Подпись Ed25519 (`X-Signature` или поле `signature` над каноническим payload) публичным ключом, зашитым в APK (`BuildConfig.CONFIG_PUBLIC_KEY`).
+1. Подпись Ed25519 (`X-Signature` над точными байтами тела ответа) публичным ключом, зашитым в APK (`BuildConfig.CONFIG_PUBLIC_KEY`, Base64 DER SubjectPublicKeyInfo). Проверка выполняется чистой Java-реализацией BouncyCastle (`Ed25519Signer`), не зависящей от JCA-провайдера Conscrypt на конкретной прошивке; на устройстве покрыта `androidTest/Ed25519DeviceTest`. Ключи, подпись и валидация схемы: `scripts/sign-config.py generate-key | sign`.
 2. Монотонный `version` (`newVersion >= currentVersion`, защита от downgrade-атаки).
 3. Валидность схемы (минимум 1 рабочая плитка звонка).
 
@@ -98,6 +98,11 @@
 }
 ```
 
+### PIN администратора (`adminPinHash`)
+- Формат: `pbkdf2-sha256$<iterations>$<base64 salt>$<base64 hash>` (PBKDF2-HMAC-SHA256, 256 бит, `iterations` 100 000–1 000 000, соль 16–64 байта). Генерация: `scripts/sign-config.py hash-pin` (PIN вводится без эха, соль случайная).
+- Пустой `adminPinHash` закрывает админ-меню. Исключение — только сборка `pilotDebug`: в ней `BuildConfig.PILOT_ADMIN_PIN_HASH` содержит тестовый PIN `2468` для эмулятора; во всех остальных вариантах, включая `production`, это поле пустое.
+- Блокировка перебора (`AdminPinGate`, хранится в device-protected `SharedPreferences`, переживает закрытие диалога и перезапуск процесса): 3–4 ошибки → 30 с, 5–6 → 5 мин, 7+ → 15 мин; успешный вход сбрасывает счётчик.
+
 ### Поддерживаемые типы плиток (`TileType`)
 - `CALL_PHONE` — звонок на номер через экран подтверждения + `ACTION_CALL`.
 - `WHATSAPP_CALL` / `WHATSAPP_CHAT` — звонок через `ContactsContract.Data` (с фоллбэком на `https://wa.me/<digits>`) или сразу чат.
@@ -183,3 +188,10 @@
 - `CONFIG_APPLIED` / `CONFIG_REJECTED`
 
 События при отсутствии сети буферизуются в локальную очередь (Room/SQLite или файл-очередь) и досылаются при появлении связи.
+
+### `meta` событий
+- Только короткие технические значения: не более 8 пар, ключ `[A-Za-z][A-Za-z0-9_]{0,31}`, значение ≤ 64 символов без управляющих символов; остальное отбрасывается.
+- Никогда не передаются номера телефонов, имена, тексты SMS/уведомлений и коды. Для `SMS_CODE_ALERT_SHOWN` вместо отправителя передаётся только `senderKind` (`numeric` / `named` / `unknown`), потому что заголовок уведомления может быть именем контакта или личным номером.
+- Примеры: `UNKNOWN_CALL_BLOCKED {reason: hidden|short|ru|kz|foreign|other, decision}`, `CONFIG_REJECTED {reason: <класс исключения>}`, `CRASH_RECOVERY {exception, frame, crashCount}`, `BOOT_SELF_CHECK {trigger, isDeviceOwner, callScreeningHeld, nlsGranted}`.
+- `nlsConnected` в heartbeat означает реальное подключение слушателя (`onListenerConnected` в живом основном процессе), а не только выданное разрешение.
+- Пробуждение `:svc` в Doze: `WorkManager` `PeriodicWorkRequest` (15 мин, `NetworkType.CONNECTED`) отправляет запрос в `SyncAndTelemetryService`; сам синк выполняется только в `:svc`.

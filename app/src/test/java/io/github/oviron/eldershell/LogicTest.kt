@@ -43,14 +43,227 @@ class LogicTest {
 
     @Test
     fun screeningDistinguishesContactsWindowAndUnknownPresentation() {
-        val local = "+7" + "0".repeat(10)
-        val foreign = "+1" + "0".repeat(10)
+        val local = parseNumber("+79161234567")
+        val foreign = parseNumber("+12025550123")
         assertEquals(ScreeningDecision.ALLOW, CallScreeningPolicy.decide(local, trusted = true, window = false))
         assertEquals(ScreeningDecision.BLOCK, CallScreeningPolicy.decide(local, trusted = false, window = false))
         assertEquals(ScreeningDecision.WARN, CallScreeningPolicy.decide(local, trusted = false, window = true))
         assertEquals(ScreeningDecision.REJECT, CallScreeningPolicy.decide(foreign, trusted = false, window = true))
         assertEquals(ScreeningDecision.REJECT, CallScreeningPolicy.decide(null, trusted = false, window = true))
+        assertEquals(ScreeningDecision.ALLOW, CallScreeningPolicy.decide(foreign, trusted = true, window = false))
     }
+
+    @Test
+    fun numberParsingNormalizesRussianLocalFormats() {
+        assertEquals(ParsedNumber("+79161234567", NumberKind.RU), parseNumber("+7 (916) 123-45-67"))
+        assertEquals(ParsedNumber("+79161234567", NumberKind.RU), parseNumber("89161234567"))
+        assertEquals(ParsedNumber("+79161234567", NumberKind.RU), parseNumber("79161234567"))
+        // 10 digits without "+" are a Russian number written without the trunk prefix.
+        assertEquals(ParsedNumber("+79161234567", NumberKind.RU), parseNumber("9161234567"))
+        assertEquals(ParsedNumber("+74951234567", NumberKind.RU), parseNumber("495 123-45-67"))
+        assertEquals("+79161234567", normalizeNumber("8 (916) 123 45 67"))
+    }
+
+    @Test
+    fun shortServiceNumbersAreLocalNotHidden() {
+        assertEquals(ParsedNumber("900", NumberKind.SHORT), parseNumber("900"))
+        assertEquals(ParsedNumber("0611", NumberKind.SHORT), parseNumber("0611"))
+        assertEquals(ParsedNumber("123456", NumberKind.SHORT), parseNumber("123456"))
+        assertEquals(NumberKind.OTHER, parseNumber("12")?.kind)
+        assertEquals(NumberKind.OTHER, parseNumber("1234567")?.kind)
+
+        val sber = parseNumber("900")
+        assertEquals(ScreeningDecision.BLOCK, CallScreeningPolicy.decide(sber, trusted = false, window = false))
+        assertEquals(ScreeningDecision.WARN, CallScreeningPolicy.decide(sber, trusted = false, window = true))
+        assertEquals(ScreeningDecision.ALLOW, CallScreeningPolicy.decide(sber, trusted = true, window = false))
+        assertEquals("short", CallScreeningPolicy.reason(sber))
+    }
+
+    @Test
+    fun kazakhstanRangesAreForeignAndSkipTheWaitWindow() {
+        for (raw in listOf("+77011234567", "+76012345678", "+70012345678", "87011234567", "7011234567")) {
+            val parsed = parseNumber(raw)
+            assertEquals(raw, NumberKind.KZ, parsed?.kind)
+            assertEquals(raw, ScreeningDecision.REJECT, CallScreeningPolicy.decide(parsed, trusted = false, window = true))
+            assertEquals(raw, ScreeningDecision.REJECT, CallScreeningPolicy.decide(parsed, trusted = false, window = false))
+        }
+        val russian = parseNumber("+79161234567")
+        assertEquals(NumberKind.RU, russian?.kind)
+        assertEquals(ScreeningDecision.WARN, CallScreeningPolicy.decide(russian, trusted = false, window = true))
+        // A trusted Kazakhstan contact still rings.
+        assertEquals(ScreeningDecision.ALLOW,
+            CallScreeningPolicy.decide(parseNumber("+77011234567"), trusted = true, window = false))
+        assertEquals("kz", CallScreeningPolicy.reason(parseNumber("+77011234567")))
+    }
+
+    @Test
+    fun hiddenAndMalformedNumbersAreRejected() {
+        assertNull(parseNumber(null))
+        assertNull(parseNumber(""))
+        assertNull(parseNumber("Unknown"))
+        assertEquals("hidden", CallScreeningPolicy.reason(null))
+        val malformed = parseNumber("+7916123")
+        assertEquals(NumberKind.OTHER, malformed?.kind)
+        assertEquals(ScreeningDecision.REJECT, CallScreeningPolicy.decide(malformed, trusted = false, window = true))
+        assertEquals(NumberKind.FOREIGN, parseNumber("+44 20 7946 0958")?.kind)
+    }
+
+    @Test
+    fun guardRequiresReleaseInsideTheControl() {
+        val guard = TremorTouchLogic(UiSettings())
+        guard.down(0, 0f, 0f, true)
+        assertFalse(guard.up(200, 10f, 0f, true, inside = false))
+        // The rejected release did not start the cooldown.
+        guard.down(300, 0f, 0f, true)
+        assertTrue(guard.up(400, 0f, 0f, true, inside = true))
+        // A cancelled gesture never fires.
+        guard.down(5_000, 0f, 0f, true)
+        guard.cancel()
+        assertFalse(guard.up(5_200, 0f, 0f, true, inside = true))
+    }
+
+    @Test
+    fun accessibilityActivationHonoursCooldownOnly() {
+        val guard = TremorTouchLogic(UiSettings(clickCooldownMs = 2000))
+        assertTrue(guard.acceptAlternative(1_000))
+        assertFalse(guard.acceptAlternative(2_999))
+        guard.down(2_000, 0f, 0f, true)
+        assertFalse(guard.up(2_500, 0f, 0f, true, true))
+        assertTrue(guard.acceptAlternative(3_000))
+    }
+
+    @Test
+    fun pinGateEscalatesLockoutAndResetsOnSuccess() {
+        val store = MemoryPinStore()
+        var now = 1_000_000L
+        val gate = AdminPinGate(store, clock = { now }, verifier = { pin, _ -> String(pin) == "2468" })
+        fun wrong() = gate.attempt("0000".toCharArray(), "hash")
+
+        assertEquals(PinAttempt.Rejected(1, 0), wrong())
+        assertEquals(PinAttempt.Rejected(2, 0), wrong())
+        assertEquals(PinAttempt.Rejected(3, now + 30_000), wrong())
+        // Locked: even the right PIN is not checked and the counter does not move.
+        assertEquals(PinAttempt.Locked(now + 30_000), gate.attempt("2468".toCharArray(), "hash"))
+        assertEquals(3, store.failures)
+        assertEquals(30_000L, gate.remainingLockMs())
+
+        now += 30_000
+        assertEquals(0L, gate.remainingLockMs())
+        assertEquals(PinAttempt.Rejected(4, now + 30_000), wrong())
+        now += 30_000
+        assertEquals(PinAttempt.Rejected(5, now + 5 * 60_000), wrong())
+        now += 5 * 60_000
+        assertEquals(PinAttempt.Rejected(6, now + 5 * 60_000), wrong())
+        now += 5 * 60_000
+        assertEquals(PinAttempt.Rejected(7, now + 15 * 60_000), wrong())
+        now += 15 * 60_000
+        assertEquals(PinAttempt.Rejected(8, now + 15 * 60_000), wrong())
+        now += 15 * 60_000
+
+        assertEquals(PinAttempt.Accepted, gate.attempt("2468".toCharArray(), "hash"))
+        assertEquals(0, store.failures)
+        assertEquals(0L, store.lockedUntilEpochMs)
+        assertEquals(PinAttempt.Rejected(1, 0), wrong())
+    }
+
+    @Test
+    fun pinGateLockSurvivesNewInstanceAndCapsClockRollback() {
+        val store = MemoryPinStore()
+        var now = 10_000_000L
+        val verifier: (CharArray, String) -> Boolean = { _, _ -> false }
+        repeat(3) { AdminPinGate(store, { now }, verifier).attempt("1111".toCharArray(), "hash") }
+        // A fresh gate (dialog reopened / process restarted) sees the same lock.
+        val reopened = AdminPinGate(store, { now }, verifier)
+        assertEquals(30_000L, reopened.remainingLockMs())
+        // If the clock jumps back, the lockout never exceeds the 15-minute maximum.
+        now -= 24 * 60 * 60_000L
+        assertEquals(AdminPinGate.MAX_LOCK_MS, reopened.remainingLockMs())
+    }
+
+    @Test
+    fun pinGateWipesThePin() {
+        val pin = "1357".toCharArray()
+        AdminPinGate(MemoryPinStore(), verifier = { _, _ -> false }).attempt(pin, "hash")
+        assertTrue(pin.all { it == '\u0000' })
+    }
+
+    @Test
+    fun verifyPinAcceptsScriptFormatAndPilotHashIsAbsentInProduction() {
+        val salt = ByteArray(16) { it.toByte() }
+        val hash = javax.crypto.SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+            .generateSecret(javax.crypto.spec.PBEKeySpec("2468".toCharArray(), salt, 100_000, 256)).encoded
+        val encoder = Base64.getEncoder()
+        val encoded = listOf("pbkdf2-sha256", "100000", encoder.encodeToString(salt), encoder.encodeToString(hash))
+            .joinToString("$")
+        assertTrue(verifyPin("2468".toCharArray(), encoded))
+        assertFalse(verifyPin("2469".toCharArray(), encoded))
+        assertFalse(verifyPin("2468".toCharArray(), ""))
+        val config = exampleConfig(1)
+        if (BuildConfig.FLAVOR == "pilot" && BuildConfig.BUILD_TYPE == "debug") {
+            // pilotDebug only: the built-in test PIN 2468 must verify.
+            assertTrue(verifyPin("2468".toCharArray(), BuildConfig.PILOT_ADMIN_PIN_HASH))
+        } else {
+            // production (what testDebugUnitTest runs) and every release: no built-in admin PIN.
+            assertEquals("", BuildConfig.PILOT_ADMIN_PIN_HASH)
+            assertEquals("", effectiveAdminPinHash(config))
+        }
+        assertEquals(encoded, effectiveAdminPinHash(config, pilotFallback = encoded))
+        assertEquals("remote", effectiveAdminPinHash(config.copy(adminPinHash = "remote"), pilotFallback = encoded))
+    }
+
+    @Test
+    fun ed25519MatchesRfc8032AndRejectsForeignKeyFormats() {
+        val publicKey = hex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+        val signature = hex("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")
+        assertTrue(Ed25519.verify(publicKey, ByteArray(0), signature))
+        assertFalse(Ed25519.verify(publicKey, byteArrayOf(0), signature))
+        assertFalse(Ed25519.verify(publicKey, ByteArray(0), signature.copyOf(63)))
+
+        val spki = Ed25519.spki(publicKey)
+        assertArrayEquals(publicKey, Ed25519.rawPublicKey(spki))
+        // The JDK encodes Ed25519 public keys with exactly this SPKI prefix.
+        val jdkKey = KeyPairGenerator.getInstance("Ed25519").generateKeyPair().public.encoded
+        assertEquals(44, jdkKey.size)
+        Ed25519.rawPublicKey(jdkKey)
+        // An RSA/EC key or truncated input is refused instead of being misread.
+        assertThrows(IllegalArgumentException::class.java) {
+            Ed25519.rawPublicKey(KeyPairGenerator.getInstance("EC").generateKeyPair().public.encoded)
+        }
+        assertThrows(IllegalArgumentException::class.java) { Ed25519.rawPublicKey(spki.copyOf(43)) }
+        assertThrows(IllegalArgumentException::class.java) {
+            SignedConfigManager.verify(ByteArray(0), "not base64!", Base64.getEncoder().encodeToString(spki))
+        }
+    }
+
+    @Test
+    fun feedbackTextAndTelemetryMetaArePrivacySafe() {
+        assertEquals("Звоним…", actionFeedbackText(TileType.CALL_PHONE))
+        assertEquals("Открываем…", actionFeedbackText(TileType.LAUNCH_APP))
+        assertEquals("Открываем…", actionFeedbackText(TileType.BUILT_IN_PHOTOS))
+        assertEquals("Открываем…", actionFeedbackText(TileType.WHATSAPP_CALL))
+        assertNull(actionFeedbackText(TileType.WAIT_FOR_CALL_TOGGLE))
+
+        assertEquals("numeric", smsSenderKind("+7 (916) 123-45-67"))
+        assertEquals("named", smsSenderKind("BankAlert"))
+        assertEquals("unknown", smsSenderKind(null))
+
+        val meta = sanitizeMeta(mapOf("reason" to "kz", "bad key" to "x", "long" to "y".repeat(65),
+            "ctl" to "a\nb", "ok_2" to "v"))
+        assertEquals(mapOf("reason" to "kz", "ok_2" to "v"), meta)
+        assertEquals(8, sanitizeMeta((1..20).associate { "k$it" to "v" }).size)
+    }
+
+    private class MemoryPinStore : PinGateStore {
+        override var failures = 0
+        override var lockedUntilEpochMs = 0L
+        override fun save(failures: Int, lockedUntilEpochMs: Long) {
+            this.failures = failures
+            this.lockedUntilEpochMs = lockedUntilEpochMs
+        }
+    }
+
+    private fun hex(value: String): ByteArray =
+        ByteArray(value.length / 2) { value.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
 
     @Test
     fun guardRejectsBriefMovedMultiTouchAndCooldownGestures() {

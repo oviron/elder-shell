@@ -28,6 +28,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -62,6 +64,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.oviron.eldershell.dpc.PolicyManager
@@ -76,6 +79,21 @@ import kotlinx.coroutines.withContext
 private val green = Color(0xFF176137)
 private val red = Color(0xFF991B1B)
 private val panel = Color(0xFF202633)
+
+/**
+ * Text size that ignores the system font_scale (UX spec §1: HOME sizes are fixed and protected from
+ * double scaling, the provisioning already raises font_scale to 1.2–1.25 for third-party apps).
+ */
+@Composable
+private fun fixedSp(value: Float): TextUnit = (value / LocalDensity.current.fontScale).sp
+
+/** Text shown right after an action is accepted (UX spec §2.5); null when the action reports itself. */
+internal fun actionFeedbackText(type: TileType): String? = when (type) {
+    TileType.CALL_PHONE -> "Звоним…"
+    TileType.EMERGENCY_DIAL -> "Открываем экстренный вызов…"
+    TileType.WAIT_FOR_CALL_TOGGLE -> null
+    else -> "Открываем…"
+}
 
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
@@ -136,8 +154,8 @@ private fun GuardedButton(
                     contentScale = ContentScale.Crop)
             }
             Text(label, color = if (background.luminance() > 0.179f) Color.Black else Color.White,
-                fontSize = (21f / density.fontScale).sp, fontWeight = FontWeight.Bold,
-                lineHeight = (23f / density.fontScale).sp, textAlign = TextAlign.Center)
+                fontSize = fixedSp(21f), fontWeight = FontWeight.Bold,
+                lineHeight = fixedSp(23f), textAlign = TextAlign.Center)
         }
     }
 }
@@ -194,6 +212,7 @@ class HomeActivity : GuardedActivity() {
             if (users.isUserUnlocked) {
                 initialSyncDone = true
                 SyncAndTelemetryService.start(this)
+                SyncWakeWorker.schedule(this)
             }
         }
     }
@@ -226,12 +245,25 @@ class HomeActivity : GuardedActivity() {
         val store = remember { ConfigStore(this) }
         var config by remember { mutableStateOf(store.current()) }
         var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
-        val fallback = remember { CrashGuard(this).fallback }
+        var fallback by remember { mutableStateOf(CrashGuard(this).fallback) }
         var pendingCall by remember { mutableStateOf<PendingCall?>(null) }
         var showPin by remember { mutableStateOf(false) }
         var showAdmin by remember { mutableStateOf(false) }
+        var feedback by remember { mutableStateOf<String?>(null) }
+        val pinGate = remember { AdminPinGate.forDevice(this) }
         val scope = rememberCoroutineScope()
         val launcher = remember { TileActionLauncher(this) }
+        LaunchedEffect(feedback) { if (feedback != null) { delay(FEEDBACK_VISIBLE_MS); feedback = null } }
+        val runTile: (Tile) -> Unit = { tile ->
+            val text = actionFeedbackText(tile.type)
+            feedback = text
+            scope.launch {
+                // Let the "Открываем…/Звоним…" banner render before the other app takes the screen
+                // (provisioning sets animation scales to 0, so the switch is otherwise instant).
+                if (text != null) delay(FEEDBACK_RENDER_MS)
+                launcher.open(tile, config)
+            }
+        }
         val handler = remember { Handler(Looper.getMainLooper()) }
         val requestPin = remember { Runnable { showPin = true } }
         DisposableEffect(Unit) { onDispose { handler.removeCallbacks(requestPin) } }
@@ -242,6 +274,7 @@ class HomeActivity : GuardedActivity() {
                 if (policy.isOwner && !policy.maintenance && hasWindowFocus()) refreshPolicy()
                 if (now / 1000 % 5 == 0L) {
                     config = withContext(Dispatchers.IO) { store.current() }
+                    fallback = CrashGuard(this@HomeActivity).fallback
                 }
             }
         }
@@ -262,7 +295,8 @@ class HomeActivity : GuardedActivity() {
             BackHandler { pendingCall = null }
             Box(Modifier.fillMaxSize().padding(16.dp)) {
                 Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(tile.label, style = MaterialTheme.typography.headlineLarge, textAlign = TextAlign.Center)
+                    Text(tile.label, fontSize = fixedSp(30f), lineHeight = fixedSp(36f),
+                        fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
                     tilePhoto(tile)?.let { Image(it.asImageBitmap(), null, Modifier.height(144.dp)) }
                 }
                 val confirm = if (call.confirmAtTop) Alignment.TopCenter else Alignment.BottomCenter
@@ -270,14 +304,15 @@ class HomeActivity : GuardedActivity() {
                 GuardedButton("ОТМЕНА", Modifier.align(cancel).fillMaxWidth().height(96.dp)) { pendingCall = null }
                 GuardedButton(callButtonLabel(tile.label), Modifier.align(confirm).fillMaxWidth().height(96.dp), green, config.ui) {
                     pendingCall = null
-                    scope.launch { launcher.open(tile, config) }
+                    runTile(tile)
                 }
             }
             return
         }
+        Box(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().padding(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             val clock = remember(now / 1000) { ZonedDateTime.now() }
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 val clockGesture = Modifier.pointerInteropFilter { event ->
                     when (event.actionMasked) {
                         MotionEvent.ACTION_DOWN -> handler.postDelayed(requestPin, 3000)
@@ -286,19 +321,24 @@ class HomeActivity : GuardedActivity() {
                     }
                     true
                 }
-                Column(clockGesture) {
-                    Text(clock.format(DateTimeFormatter.ofPattern("HH:mm")), fontSize = 34.sp, fontWeight = FontWeight.Bold)
-                    Text(clock.format(DateTimeFormatter.ofPattern("EEEE, d MMMM", Locale.forLanguageTag("ru"))), fontSize = 15.sp)
+                // weight(1f): a long weekday/month name wraps instead of pushing the battery off screen.
+                Column(clockGesture.weight(1f)) {
+                    Text(clock.format(DateTimeFormatter.ofPattern("HH:mm")), fontSize = fixedSp(34f),
+                        lineHeight = fixedSp(40f), fontWeight = FontWeight.Bold, maxLines = 1)
+                    Text(clock.format(DateTimeFormatter.ofPattern("EEEE, d MMMM", Locale.forLanguageTag("ru"))),
+                        fontSize = fixedSp(16f), lineHeight = fixedSp(20f))
                 }
                 Column(horizontalAlignment = Alignment.End) {
-                    Text(if (battery in 0..100) "$battery%" else "—", fontSize = 26.sp,
+                    Text(if (battery in 0..100) "$battery%" else "—", fontSize = fixedSp(26f), lineHeight = fixedSp(32f),
+                        maxLines = 1,
                         color = if (battery in 0..9) Color(0xFFFF8989) else if (battery in 10..19) Color.Yellow else Color.White)
-                    Text(if (online) "Сеть есть" else "Нет сети", fontSize = 15.sp)
+                    Text(if (online) "Сеть есть" else "Нет сети", fontSize = fixedSp(16f), maxLines = 1)
                 }
             }
             if (muted) Text("ЗВУК ВЫКЛЮЧЕН — сдвиньте переключатель", Modifier.fillMaxWidth()
-                .background(red).padding(10.dp), fontWeight = FontWeight.Bold)
-            if (fallback) Text("Безопасный режим")
+                .background(red).padding(10.dp), fontSize = fixedSp(18f), lineHeight = fixedSp(22f),
+                fontWeight = FontWeight.Bold)
+            if (fallback) Text("Безопасный режим", fontSize = fixedSp(18f))
             val tiles = if (fallback) config.tiles.filter {
                 it.type == TileType.EMERGENCY_DIAL || it.type == TileType.CALL_PHONE || it.id == "dial"
             } else config.tiles
@@ -314,7 +354,7 @@ class HomeActivity : GuardedActivity() {
                                 if (fallback) null else tilePhoto(tile)) {
                                 if (tile.type in callTiles || tile.preferDirectCall) {
                                     pendingCall = PendingCall(tile, confirmAtTop = index * 2 >= rows.lastIndex)
-                                } else scope.launch { launcher.open(tile, config) }
+                                } else runTile(tile)
                             }
                         }
                     }
@@ -322,28 +362,55 @@ class HomeActivity : GuardedActivity() {
                 }
             }
         }
+        feedback?.let { text ->
+            Text(text, Modifier.align(Alignment.Center).fillMaxWidth().padding(24.dp)
+                .clip(RoundedCornerShape(16.dp)).background(Color(0xF0101010)).padding(24.dp),
+                color = Color.White, fontSize = fixedSp(30f), lineHeight = fixedSp(36f),
+                fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
+        }
+        }
 
         if (showPin && policy.isOwner) {
             var pin by remember { mutableStateOf("") }
             var invalid by remember { mutableStateOf(false) }
             var checking by remember { mutableStateOf(false) }
+            val pinScope = rememberCoroutineScope()
+            // Re-read every recomposition (Home recomposes each second via `now`): the countdown is live and
+            // the lockout persists across dialog dismissal and process restarts.
+            val lockedMs = pinGate.remainingLockMs(now)
+            val adminHash = effectiveAdminPinHash(config)
             AlertDialog(onDismissRequest = { showPin = false }, title = { Text("Администратор") },
                 text = {
-                    OutlinedTextField(pin, { pin = it.filter(Char::isDigit).take(16) },
-                        label = { Text("PIN") }, isError = invalid,
-                        visualTransformation = PasswordVisualTransformation(),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword))
+                    Column(Modifier.verticalScroll(rememberScrollState())) {
+                        OutlinedTextField(pin, { pin = it.filter(Char::isDigit).take(16) },
+                            label = { Text("PIN") }, isError = invalid, enabled = lockedMs == 0L,
+                            visualTransformation = PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword))
+                        when {
+                            lockedMs > 0 -> Text("Слишком много попыток. Подождите ${(lockedMs + 999) / 1000} с",
+                                color = Color(0xFFFF8989))
+                            adminHash.isBlank() -> Text("PIN администратора не задан в конфигурации")
+                            invalid -> Text("Неверный PIN", color = Color(0xFFFF8989))
+                        }
+                    }
                 },
                 confirmButton = {
-                    TextButton(enabled = !checking && pin.length >= 4, onClick = {
+                    TextButton(enabled = !checking && lockedMs == 0L && pin.length >= 4, onClick = {
                         checking = true
                         val candidate = pin.toCharArray()
                         pin = ""
-                        scope.launch {
-                            val accepted = withContext(Dispatchers.Default) { verifyPin(candidate, config.adminPinHash) }
+                        pinScope.launch {
+                            val result = withContext(Dispatchers.Default) { pinGate.attempt(candidate, adminHash) }
                             delay(1000)
-                            if (accepted) { showPin = false; showAdmin = true }
-                            else { invalid = true; checking = false }
+                            checking = false
+                            when (result) {
+                                PinAttempt.Accepted -> if (showPin) {
+                                    invalid = false
+                                    showPin = false
+                                    showAdmin = true
+                                }
+                                is PinAttempt.Rejected, is PinAttempt.Locked -> invalid = true
+                            }
                         }
                     }) { Text("Войти") }
                 },
@@ -353,7 +420,7 @@ class HomeActivity : GuardedActivity() {
             var confirmRelease by remember { mutableStateOf(false) }
             AlertDialog(onDismissRequest = { showAdmin = false }, title = { Text("Администрирование") },
                 text = {
-                    Column {
+                    Column(Modifier.verticalScroll(rememberScrollState())) {
                         TextButton(onClick = {
                             if (policy.isOwner) {
                                 policy.allowMaintenance()
@@ -385,6 +452,8 @@ class HomeActivity : GuardedActivity() {
     private companion object {
         val callTiles = setOf(TileType.CALL_PHONE, TileType.WHATSAPP_CALL, TileType.TELEGRAM_CALL)
         const val POLICY_RETRY_MS = 30_000L
+        const val FEEDBACK_RENDER_MS = 150L
+        const val FEEDBACK_VISIBLE_MS = 2_500L
     }
 }
 
@@ -426,7 +495,7 @@ class IncomingCallOverlayActivity : GuardedActivity() {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp),
                     horizontalAlignment = Alignment.CenterHorizontally) {
                     if (otp != 0L) Text("НИКОМУ НЕ ГОВОРИТЕ КОД", Modifier.fillMaxWidth().background(red).padding(16.dp),
-                        fontSize = 30.sp, fontWeight = FontWeight.Bold)
+                        fontSize = fixedSp(30f), lineHeight = fixedSp(36f), fontWeight = FontWeight.Bold)
                     if (current != null) {
                         val context = LocalContext.current
                         val avatar = remember(current.icon) {
@@ -440,9 +509,10 @@ class IncomingCallOverlayActivity : GuardedActivity() {
                             }.getOrNull()
                         }
                         if (avatar != null) Image(avatar, null, Modifier.size(96.dp).clip(RoundedCornerShape(16.dp)))
-                        Text(current.name, fontSize = 34.sp, textAlign = TextAlign.Center)
+                        Text(current.name, fontSize = fixedSp(34f), lineHeight = fixedSp(40f), textAlign = TextAlign.Center,
+                            maxLines = 3)
                         if (current.warning) Text("НЕЗНАКОМЫЙ НОМЕР. Не называйте коды", color = Color(0xFFFF8888),
-                            fontSize = 25.sp)
+                            fontSize = fixedSp(25f), lineHeight = fixedSp(30f))
                         Spacer(Modifier.weight(1f))
                         GuardedButton("ОТВЕТИТЬ", Modifier.fillMaxWidth().height(100.dp), green) { act(current, current.answer) }
                         GuardedButton("СБРОСИТЬ", Modifier.fillMaxWidth().height(100.dp), red) { act(current, current.decline) }
@@ -496,7 +566,8 @@ class ReadOnlyPhotosActivity : GuardedActivity() {
                         val photo = bitmap
                         if (photo != null) Image(photo.asImageBitmap(), "Фотография", Modifier.fillMaxSize(),
                             contentScale = ContentScale.Fit)
-                        else if (canRead()) Text(if (photos.isEmpty()) "Фотографий нет" else "Фото недоступно")
+                        else if (canRead()) Text(if (photos.isEmpty()) "Фотографий нет" else "Фото недоступно",
+                            fontSize = fixedSp(24f))
                         else GuardedButton("ОТКРЫТЬ ФОТО", Modifier.fillMaxWidth().height(80.dp)) {
                             permission.launch(arrayOf(Manifest.permission.READ_MEDIA_IMAGES,
                                 Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED))

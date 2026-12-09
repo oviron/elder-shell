@@ -3,6 +3,8 @@ package io.github.oviron.eldershell
 import android.Manifest
 import android.app.admin.DevicePolicyManager
 import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteDatabaseLockedException
 import android.os.UserManager
 import io.github.oviron.eldershell.dpc.PolicyManager
 import io.github.oviron.eldershell.dpc.forbiddenLockTaskPackages
@@ -75,8 +77,8 @@ class DeviceStateTest {
         assertFalse(guard.fallback)
     }
 
-    // Store semantics only: the JDK Ed25519 provider is used. Whether the device's Conscrypt provides
-    // Ed25519 must be verified separately on a device (instrumented test).
+    // The app verifies with BouncyCastle; the JDK provider (Conscrypt off) is only used here to *sign*.
+    // Verification on ART is covered by androidTest/Ed25519DeviceTest.
     @Test
     @ConscryptMode(ConscryptMode.Mode.OFF)
     fun configStoreSkipsRewriteForIdenticalPayloadAndRejectsDowngrade() {
@@ -150,5 +152,73 @@ class DeviceStateTest {
         val config = ConfigStore(context).current()
         assertEquals(0L, config.version)
         assertTrue(config.tiles.any { it.type == TileType.EMERGENCY_DIAL })
+        // The shipped default never carries an admin PIN; only the pilotDebug BuildConfig may.
+        assertEquals("", config.adminPinHash)
+    }
+
+    @Test
+    fun adminPinLockoutPersistsAcrossGateInstances() {
+        val reject: (CharArray, String) -> Boolean = { _, _ -> false }
+        fun gate() = AdminPinGate(SharedPrefsPinGateStore(context.createDeviceProtectedStorageContext()
+            .getSharedPreferences("admin_pin", Context.MODE_PRIVATE)), verifier = reject)
+        repeat(3) { gate().attempt("0000".toCharArray(), "hash") }
+        // A new gate over the same preferences file (dialog reopened / process restarted) is still locked.
+        val reopened = AdminPinGate.forDevice(context)
+        assertTrue(reopened.remainingLockMs() in 1..30_000L)
+        assertTrue(reopened.attempt("2468".toCharArray(), "hash") is PinAttempt.Locked)
+    }
+
+    @Test
+    fun telemetryEventsCarrySanitizedMeta() {
+        TelemetryQueue(context).add("UNKNOWN_CALL_BLOCKED", mapOf("reason" to "kz", "number" to "+7701\n1234567"))
+        TelemetryQueue(context).add("BOOT_SELF_CHECK")
+        val events = TelemetryQueue(context).use { it.batch() }.map { it.second }
+        assertEquals(mapOf("reason" to "kz"), events[0].meta)
+        assertEquals(emptyMap<String, String>(), events[1].meta)
+        TelemetryQueue(context).add("NOT_A_SPEC_EVENT", mapOf("reason" to "x"))
+        assertEquals(2, TelemetryQueue(context).use { it.batch() }.size)
+    }
+
+    @Test
+    fun telemetryDatabaseUpgradesFromVersionOneWithoutLosingEvents() {
+        val path = context.createDeviceProtectedStorageContext().getDatabasePath("elder-events.db")
+        path.parentFile?.mkdirs()
+        SQLiteDatabase.openOrCreateDatabase(path, null).use { db ->
+            db.execSQL("CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL, created INTEGER NOT NULL)")
+            db.execSQL("INSERT INTO events (type, created) VALUES ('CRASH_RECOVERY', 42)")
+            db.version = 1
+        }
+        TelemetryQueue(context).add("CONFIG_APPLIED", mapOf("configVersion" to "5"))
+        val events = TelemetryQueue(context).use { it.batch() }.map { it.second }
+        assertEquals(listOf("CRASH_RECOVERY", "CONFIG_APPLIED"), events.map { it.eventType })
+        assertEquals(emptyMap<String, String>(), events[0].meta)
+        assertEquals(mapOf("configVersion" to "5"), events[1].meta)
+    }
+
+    @Test
+    fun databaseLockIsRetriedAFewTimesThenSurfaced() {
+        var calls = 0
+        assertEquals("ok", retryOnDatabaseLock(backoffMs = 1) {
+            calls++
+            if (calls < 3) throw SQLiteDatabaseLockedException("busy")
+            "ok"
+        })
+        assertEquals(3, calls)
+        calls = 0
+        assertThrows(SQLiteDatabaseLockedException::class.java) {
+            retryOnDatabaseLock(backoffMs = 1) { calls++; throw SQLiteDatabaseLockedException("busy") }
+        }
+        assertEquals(3, calls)
+    }
+
+    @Test
+    fun listenerStateRequiresALiveListenerProcess() {
+        assertFalse(NlsState.isConnected(context, alivePids = setOf(1234)))
+        NlsState.markConnected(context, connected = true, pid = 1234)
+        assertTrue(NlsState.isConnected(context, alivePids = setOf(1234, 99)))
+        // The listener's process died without onListenerDisconnected: not reported as connected.
+        assertFalse(NlsState.isConnected(context, alivePids = setOf(99)))
+        NlsState.markConnected(context, connected = false, pid = 1234)
+        assertFalse(NlsState.isConnected(context, alivePids = setOf(1234)))
     }
 }

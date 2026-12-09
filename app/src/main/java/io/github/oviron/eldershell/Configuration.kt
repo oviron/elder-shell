@@ -3,15 +3,14 @@ package io.github.oviron.eldershell
 import android.content.Context
 import android.util.AtomicFile
 import java.net.URI
-import java.security.KeyFactory
 import java.security.MessageDigest
-import java.security.Signature
-import java.security.spec.X509EncodedKeySpec
 import java.util.Base64
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.PBEKeySpec
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import org.bouncycastle.crypto.params.Ed25519PublicKeyParameters
+import org.bouncycastle.crypto.signers.Ed25519Signer
 
 @Serializable
 data class ElderConfig(
@@ -132,15 +131,48 @@ internal fun validateConfig(config: ElderConfig): ElderConfig {
     return config
 }
 
+/**
+ * Ed25519 verification that does not depend on the platform JCA provider.
+ *
+ * KeyFactory/Signature "Ed25519" availability in Android's Conscrypt differs between releases and
+ * Mainline module versions, so the pure-Java BouncyCastle lightweight implementation is used on every
+ * runtime (JVM unit tests and ART behave identically). The key format is unchanged: Base64 DER
+ * SubjectPublicKeyInfo, as printed by `openssl pkey -pubout -outform DER` / scripts/sign-config.py.
+ */
+internal object Ed25519 {
+    /** DER prefix of an Ed25519 SubjectPublicKeyInfo: SEQUENCE { SEQUENCE { OID 1.3.101.112 } BIT STRING }. */
+    private val spkiPrefix = byteArrayOf(
+        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00
+    )
+    const val PUBLIC_KEY_SIZE = 32
+    const val SIGNATURE_SIZE = 64
+
+    fun rawPublicKey(spki: ByteArray): ByteArray {
+        require(spki.size == spkiPrefix.size + PUBLIC_KEY_SIZE &&
+            spki.copyOfRange(0, spkiPrefix.size).contentEquals(spkiPrefix)) { "Expected an Ed25519 SPKI public key" }
+        return spki.copyOfRange(spkiPrefix.size, spki.size)
+    }
+
+    fun spki(rawPublicKey: ByteArray): ByteArray {
+        require(rawPublicKey.size == PUBLIC_KEY_SIZE)
+        return spkiPrefix + rawPublicKey
+    }
+
+    fun verify(rawPublicKey: ByteArray, payload: ByteArray, signature: ByteArray): Boolean {
+        if (rawPublicKey.size != PUBLIC_KEY_SIZE || signature.size != SIGNATURE_SIZE) return false
+        val verifier = Ed25519Signer()
+        verifier.init(false, Ed25519PublicKeyParameters(rawPublicKey, 0))
+        verifier.update(payload, 0, payload.size)
+        return verifier.verifySignature(signature)
+    }
+}
+
 object SignedConfigManager {
+    /** Throws [IllegalArgumentException] for a malformed key/signature or a signature that does not verify. */
     fun verify(payload: ByteArray, signature: String, publicKey: String) {
-        val key = KeyFactory.getInstance("Ed25519").generatePublic(
-            X509EncodedKeySpec(Base64.getDecoder().decode(publicKey))
-        )
-        val verifier = Signature.getInstance("Ed25519")
-        verifier.initVerify(key)
-        verifier.update(payload)
-        require(verifier.verify(Base64.getDecoder().decode(signature))) { "Invalid signature" }
+        val decoder = Base64.getDecoder()
+        val key = Ed25519.rawPublicKey(decoder.decode(publicKey.trim()))
+        require(Ed25519.verify(key, payload, decoder.decode(signature.trim()))) { "Invalid signature" }
     }
 
     fun decode(payload: ByteArray, signature: String, publicKey: String, minimumVersion: Long): ElderConfig {
