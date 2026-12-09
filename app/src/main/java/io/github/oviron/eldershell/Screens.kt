@@ -194,6 +194,7 @@ class HomeActivity : GuardedActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        setShowWhenLocked(true)
         setContent { ElderSurface { Home() } }
     }
 
@@ -204,6 +205,9 @@ class HomeActivity : GuardedActivity() {
 
     override fun onResume() {
         super.onResume()
+        getSystemService(android.app.KeyguardManager::class.java)
+            ?.takeIf { it.isKeyguardLocked }
+            ?.requestDismissKeyguard(this, null)
         stabilityHandler.removeCallbacks(markStable)
         stabilityHandler.postDelayed(markStable, CrashGuard.STABLE_UPTIME_MS)
         refreshPolicy()
@@ -483,6 +487,7 @@ private fun tilePhoto(tile: Tile): Bitmap? {
 class IncomingCallOverlayActivity : GuardedActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        setShowWhenLocked(true)
         setContent {
             ElderSurface {
                 val calls by CallCards.calls.collectAsState()
@@ -542,6 +547,7 @@ class ReadOnlyPhotosActivity : GuardedActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        setShowWhenLocked(true)
         setContent {
             ElderSurface {
                 val photos by produceState(emptyList<Uri>(), permissionVersion) {

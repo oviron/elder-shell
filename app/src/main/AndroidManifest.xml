@@ -34,6 +34,7 @@
         android:testOnly="${pilotOnly}" android:supportsRtl="true">
         <activity android:name=".HomeActivity" android:exported="true" android:directBootAware="true"
             android:launchMode="singleTask" android:lockTaskMode="if_whitelisted"
+            android:showWhenLocked="true"
             android:screenOrientation="portrait">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -48,6 +49,7 @@
         <activity android:name=".IncomingCallOverlayActivity" android:exported="false"
             android:excludeFromRecents="true" android:showWhenLocked="true" android:turnScreenOn="true" />
         <activity android:name=".ReadOnlyPhotosActivity" android:exported="false"
+            android:showWhenLocked="true"
             android:screenOrientation="portrait" />
         <receiver android:name=".dpc.ElderDeviceAdminReceiver" android:exported="true"
             android:permission="android.permission.BIND_DEVICE_ADMIN" android:directBootAware="true">
