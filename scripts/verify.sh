@@ -27,14 +27,16 @@ done
 printf 'font_scale = '
 "${adb[@]}" shell settings get system font_scale
 "${adb[@]}" shell wm density
-roles=$("${adb[@]}" shell dumpsys role)
-if ! awk -v package="$pkg" '
-  /android\.app\.role\.CALL_SCREENING/ { remaining=12 }
-  remaining > 0 && index($0, package) { found=1 }
-  remaining > 0 { remaining-- }
-  END { if (found) print "CALL_SCREENING holder: " package; exit !found }
-' <<< "$roles"; then
-  printf 'CALL_SCREENING role could not be confirmed.\n' >&2
+holders=$("${adb[@]}" shell cmd role get-role-holders --user 0 android.app.role.CALL_SCREENING | tr -d '\r')
+if [[ ";$holders;" == *";$pkg;"* ]]; then
+  printf 'CALL_SCREENING holder: %s\n' "$pkg"
+else
+  printf 'CALL_SCREENING role could not be confirmed (holders: %s).\n' "${holders:-none}" >&2
+  status=1
+fi
+behavior=$("${adb[@]}" shell settings get secure incall_power_button_behavior | tr -d '\r')
+if [[ "$behavior" != 1 ]]; then
+  printf 'incall_power_button_behavior must be 1 (screen off, no hang-up); found %s.\n' "$behavior" >&2
   status=1
 fi
 listeners=$("${adb[@]}" shell settings get secure enabled_notification_listeners)

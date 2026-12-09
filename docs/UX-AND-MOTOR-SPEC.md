@@ -56,7 +56,7 @@
 ## 6. Системные настройки ОС (применяются при провижининге)
 
 - **Навигация:** 3-кнопочная (`navigation_mode = 0`), без кнопки «Недавние» в Lock Task (`OVERVIEW` выключен).
-- **Отключить:** ассистент по удержанию Home (`assist_long_press_home_enabled=0`) и Power, боковую панель (`edge_panel_toggle=0`), скриншот тремя пальцами (`oplus_customize_smart_apperceive_screen_capture=0`), 5×Power Emergency SOS (`emergency_gesture_enabled=0`), автоэнергосбережение 50 % (`low_power_trigger_level=0`), кнопки на экране блокировки, завершение вызова кнопкой питания (`incall_power_button_behavior=0`).
+- **Отключить:** ассистент по удержанию Home (`assist_long_press_home_enabled=0`) и Power, боковую панель (`edge_panel_toggle=0`), скриншот тремя пальцами (`oplus_customize_smart_apperceive_screen_capture=0`), 5×Power Emergency SOS (`emergency_gesture_enabled=0`), автоэнергосбережение 50 % (`low_power_trigger_level=0`), кнопки на экране блокировки, завершение вызова кнопкой питания (`incall_power_button_behavior=1`: в AOSP `1` = только погасить экран, `2` = сбросить звонок).
 - **Включить:** тактильную отдачу (`haptic_feedback_enabled=1`), высокий контраст текста (`high_text_contrast_enabled=1`), `long_press_timeout=1000`, `screen_off_timeout=90000` (90 с), анимации `0.0`.
 - **Плотность и шрифт:** старт `wm density 504` (или `480`) + `font_scale 1.2–1.25` (жёсткий потолок `540 dpi` = `sw320dp`, выше которого ломается вёрстка системных диалогов и мессенджеров).
 - **Клавиатура:** `Gboard` с одним языком, рядом цифр, высокой раскладкой, офлайн-голосовым вводом; выключены свайп-ввод, подсказки эмодзи и всплывающие клавиши.

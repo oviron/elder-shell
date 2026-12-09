@@ -1,17 +1,27 @@
 package io.github.oviron.eldershell
 
+import android.Manifest
 import android.app.admin.DevicePolicyManager
 import android.content.Context
 import android.os.UserManager
+import io.github.oviron.eldershell.dpc.PolicyManager
+import io.github.oviron.eldershell.dpc.forbiddenLockTaskPackages
+import io.github.oviron.eldershell.dpc.grantedPermissions
 import io.github.oviron.eldershell.dpc.lockTaskFeatures
 import io.github.oviron.eldershell.dpc.managedRestrictions
+import io.github.oviron.eldershell.dpc.retiredRestrictions
+import java.security.KeyPairGenerator
+import java.security.Signature
 import java.time.LocalDate
+import java.util.Base64
+import kotlinx.serialization.encodeToString
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.ConscryptMode
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = android.app.Application::class)
@@ -21,9 +31,87 @@ class DeviceStateTest {
     @Test
     fun managedPoliciesPreserveSoundAndMediaDialogs() {
         assertFalse(UserManager.DISALLOW_ADJUST_VOLUME in managedRestrictions)
+        assertFalse(UserManager.DISALLOW_DEBUGGING_FEATURES in managedRestrictions)
         assertEquals(0, lockTaskFeatures and DevicePolicyManager.LOCK_TASK_FEATURE_BLOCK_ACTIVITY_START_IN_TASK)
         assertEquals(DevicePolicyManager.LOCK_TASK_FEATURE_HOME or DevicePolicyManager.LOCK_TASK_FEATURE_SYSTEM_INFO,
             lockTaskFeatures)
+    }
+
+    @Test
+    fun installRestrictionsKeepDeviceOwnerAndPlayUpdatesWorking() {
+        // DISALLOW_INSTALL_APPS also blocks Device Owner PackageInstaller sessions and Play updates.
+        assertFalse(UserManager.DISALLOW_INSTALL_APPS in managedRestrictions)
+        assertTrue(UserManager.DISALLOW_INSTALL_APPS in retiredRestrictions)
+        assertTrue(UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES_GLOBALLY in managedRestrictions)
+        assertTrue(retiredRestrictions.none { it in managedRestrictions })
+        assertTrue(Manifest.permission.READ_MEDIA_IMAGES in grantedPermissions)
+        assertTrue(Manifest.permission.CALL_PHONE in grantedPermissions)
+    }
+
+    @Test
+    fun allowedPackagesNeverContainFrameworkResolverOrForbiddenApps() {
+        val base = ConfigStore(context).current()
+        val requested = listOf("android", "com.android.settings", "com.android.vending", "com.google.android.gms",
+            "com.whatsapp")
+        val config = base.copy(
+            lockTask = base.lockTask.copy(allowedPackages = requested),
+            tiles = base.tiles + Tile("framework", TileType.LAUNCH_APP, "Framework", packageName = "android")
+        )
+        val allowed = PolicyManager(context).allowedPackages(config)
+        forbiddenLockTaskPackages.forEach { assertFalse("$it must not be lock-task allowed", it in allowed) }
+        assertTrue("com.whatsapp" in allowed)
+        assertTrue(context.packageName in allowed)
+        assertTrue("com.google.android.dialer" in allowed)
+    }
+
+    @Test
+    fun crashGuardLeavesFallbackAfterStableRun() {
+        val guard = CrashGuard(context)
+        repeat(4) { guard.record() }
+        assertTrue(guard.fallback)
+        guard.markStable()
+        assertFalse(guard.fallback)
+        guard.record()
+        assertFalse(guard.fallback)
+    }
+
+    // Store semantics only: the JDK Ed25519 provider is used. Whether the device's Conscrypt provides
+    // Ed25519 must be verified separately on a device (instrumented test).
+    @Test
+    @ConscryptMode(ConscryptMode.Mode.OFF)
+    fun configStoreSkipsRewriteForIdenticalPayloadAndRejectsDowngrade() {
+        val pair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
+        val store = ConfigStore(context, Base64.getEncoder().encodeToString(pair.public.encoded))
+        fun signed(version: Long, label: String = "Emergency"): Pair<ByteArray, String> {
+            val config = ElderConfig(version = version,
+                tiles = listOf(Tile("emergency", TileType.EMERGENCY_DIAL, label)) +
+                    (1..5).map { Tile("photo$it", TileType.BUILT_IN_PHOTOS, "Photo $it") })
+            val payload = configJson.encodeToString(config).toByteArray()
+            val signature = Signature.getInstance("Ed25519").run {
+                initSign(pair.private)
+                update(payload)
+                Base64.getEncoder().encodeToString(sign())
+            }
+            return payload to signature
+        }
+
+        val (first, firstSignature) = signed(2)
+        assertTrue(store.update(first, firstSignature).changed)
+        val stored = context.createDeviceProtectedStorageContext().filesDir.resolve("config.json")
+        val writtenAt = stored.lastModified()
+        val repeated = store.update(first, firstSignature)
+        assertFalse(repeated.changed)
+        assertEquals(2L, repeated.config.version)
+        assertEquals(writtenAt, stored.lastModified())
+        assertEquals(2L, store.current().version)
+
+        val (sameVersion, sameVersionSignature) = signed(2, "Emergency call")
+        assertTrue(store.update(sameVersion, sameVersionSignature).changed)
+        val (newer, newerSignature) = signed(3)
+        assertTrue(store.update(newer, newerSignature).changed)
+        assertEquals(3L, store.current().version)
+        assertThrows(IllegalArgumentException::class.java) { store.update(first, firstSignature) }
+        assertEquals(3L, store.current().version)
     }
 
     @Test

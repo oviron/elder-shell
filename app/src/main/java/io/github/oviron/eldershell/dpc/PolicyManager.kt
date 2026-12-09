@@ -1,5 +1,6 @@
 package io.github.oviron.eldershell.dpc
 
+import android.Manifest
 import android.app.AlarmManager
 import android.app.PendingIntent
 import android.app.admin.DevicePolicyManager
@@ -19,13 +20,32 @@ import io.github.oviron.eldershell.HomeActivity
 import io.github.oviron.eldershell.PolicyRefreshReceiver
 import io.github.oviron.eldershell.TileType
 
+/**
+ * DISALLOW_INSTALL_APPS is intentionally absent: it also blocks Device Owner PackageInstaller sessions
+ * (silent updates from :svc) and Play Store updates of WebView/messengers. Sideloading is blocked by
+ * DISALLOW_INSTALL_UNKNOWN_SOURCES_GLOBALLY, and Play is unreachable because it is not lock-task allowed.
+ */
 internal val managedRestrictions = listOf(
     UserManager.DISALLOW_FACTORY_RESET, UserManager.DISALLOW_SAFE_BOOT,
-    UserManager.DISALLOW_INSTALL_APPS, UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES_GLOBALLY,
+    UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES_GLOBALLY,
     UserManager.DISALLOW_UNINSTALL_APPS, UserManager.DISALLOW_MODIFY_ACCOUNTS,
     UserManager.DISALLOW_ADD_USER, UserManager.DISALLOW_CONFIG_WIFI,
     UserManager.DISALLOW_CONFIG_CREDENTIALS, UserManager.DISALLOW_CONFIG_DATE_TIME,
     UserManager.DISALLOW_SYSTEM_ERROR_DIALOGS, UserManager.DISALLOW_USB_FILE_TRANSFER
+)
+
+/** Restrictions applied by earlier builds that must be actively lifted on upgrade. */
+internal val retiredRestrictions = listOf(UserManager.DISALLOW_INSTALL_APPS)
+
+internal val grantedPermissions = listOf(
+    Manifest.permission.CALL_PHONE, Manifest.permission.READ_CONTACTS, Manifest.permission.READ_PHONE_STATE,
+    Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.POST_NOTIFICATIONS
+)
+
+/** Packages that must never be lock-task allowed, regardless of configuration. */
+internal val forbiddenLockTaskPackages = setOf(
+    "android", "com.android.settings", "com.google.android.gms", "com.android.vending",
+    "com.android.chrome", "com.android.browser", "org.mozilla.firefox"
 )
 
 internal val lockTaskFeatures =
@@ -46,10 +66,8 @@ class PolicyManager(private val context: Context) {
         val browsers = Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://example.invalid"))
             .addCategory(Intent.CATEGORY_BROWSABLE)
         val disallowed = (pm.queryIntentActivities(home, 0) + pm.queryIntentActivities(browsers, 0))
-            .map { it.activityInfo.packageName }.toSet() + setOf(
-            "com.android.settings", "com.google.android.gms", "com.android.vending",
-            "com.android.chrome", "com.android.browser", "org.mozilla.firefox"
-        )
+            .map { it.activityInfo.packageName }.toSet() + forbiddenLockTaskPackages
+        // With several cameras this resolves to ResolverActivity in package "android"; that is filtered out.
         val camera = Intent(MediaStore.ACTION_IMAGE_CAPTURE).resolveActivity(pm)?.packageName
         val dialer = context.getSystemService(TelecomManager::class.java)?.defaultDialerPackage
         val requested = config.lockTask.allowedPackages + config.tiles
@@ -63,9 +81,10 @@ class PolicyManager(private val context: Context) {
         if (boot) prefs.edit().remove("maintenanceUntil").putLong("captureBootVersion", config.version).commit()
         val now = System.currentTimeMillis()
         val until = config.lockTask.screenCaptureUnlockUntilEpochMs
-        val captureUnlocked = until > now && config.version > prefs.getLong("captureBootVersion", -1)
+        val timedCaptureUnlock = until > now && config.version > prefs.getLong("captureBootVersion", -1)
+        val captureUnlocked = !config.lockTask.screenCaptureDisabled || timedCaptureUnlock
         val deadlines = listOfNotNull(
-            until.takeIf { captureUnlocked },
+            until.takeIf { timedCaptureUnlock },
             prefs.getLong("maintenanceUntil", 0).takeIf { it > now }
         )
         scheduleRefresh(deadlines.minOrNull())
@@ -99,6 +118,13 @@ class PolicyManager(private val context: Context) {
                 else dpm.addUserRestriction(admin, it)
             }
         }
+        retiredRestrictions.forEach { attempt("Retired restriction") { dpm.clearUserRestriction(admin, it) } }
+        grantedPermissions.forEach { permission ->
+            attempt("Permission grant") {
+                dpm.setPermissionGrantState(admin, context.packageName, permission,
+                    DevicePolicyManager.PERMISSION_GRANT_STATE_GRANTED)
+            }
+        }
     }
 
     fun allowMaintenance() {
@@ -127,7 +153,15 @@ class PolicyManager(private val context: Context) {
         attempt("Reset protection reset") {
             dpm.setFactoryResetProtectionPolicy(admin, null)
         }
-        managedRestrictions.forEach { attempt("User restriction reset") { dpm.clearUserRestriction(admin, it) } }
+        (managedRestrictions + retiredRestrictions).forEach {
+            attempt("User restriction reset") { dpm.clearUserRestriction(admin, it) }
+        }
+        grantedPermissions.forEach { permission ->
+            attempt("Permission grant reset") {
+                dpm.setPermissionGrantState(admin, context.packageName, permission,
+                    DevicePolicyManager.PERMISSION_GRANT_STATE_DEFAULT)
+            }
+        }
         attempt("Remove device owner") { dpm.clearDeviceOwnerApp(context.packageName) }
         return !isOwner
     }

@@ -151,20 +151,28 @@ object SignedConfigManager {
     }
 }
 
-class ConfigStore(context: Context) {
+/** [changed] is false when the downloaded payload is byte-identical to the stored one (same version). */
+data class ConfigUpdate(val config: ElderConfig, val changed: Boolean)
+
+class ConfigStore(context: Context, private val publicKey: String = BuildConfig.CONFIG_PUBLIC_KEY) {
     private val storage = context.createDeviceProtectedStorageContext()
     private val file = AtomicFile(storage.filesDir.resolve("config.json"))
 
-    fun current(): ElderConfig = runCatching {
-        validateConfig(configJson.decodeFromString<ElderConfig>(file.baseFile.readText()))
-    }.getOrElse {
+    fun current(): ElderConfig = runCatching { decodeStored(file.readFully()) }.getOrElse {
         storage.assets.open("default_config.json").bufferedReader().use {
             validateConfig(configJson.decodeFromString<ElderConfig>(it.readText()))
         }
     }
 
-    fun update(payload: ByteArray, signature: String): ElderConfig {
-        val config = SignedConfigManager.decode(payload, signature, BuildConfig.CONFIG_PUBLIC_KEY, current().version)
+    fun update(payload: ByteArray, signature: String): ConfigUpdate {
+        val stored = runCatching { file.readFully() }.getOrNull()
+        val current = stored?.let { runCatching { decodeStored(it) }.getOrNull() } ?: current()
+        val config = SignedConfigManager.decode(payload, signature, publicKey, current.version)
+        // The same signed config is re-downloaded every sync cycle: skip the flash write, the
+        // CONFIG_APPLIED event and the policy re-apply when nothing changed.
+        if (config.version == current.version && stored != null && stored.contentEquals(payload)) {
+            return ConfigUpdate(config, changed = false)
+        }
         val output = file.startWrite()
         try {
             output.write(payload)
@@ -173,8 +181,11 @@ class ConfigStore(context: Context) {
             file.failWrite(output)
             throw error
         }
-        return config
+        return ConfigUpdate(config, changed = true)
     }
+
+    private fun decodeStored(bytes: ByteArray): ElderConfig =
+        validateConfig(configJson.decodeFromString<ElderConfig>(bytes.decodeToString()))
 }
 
 internal fun verifyPin(pin: CharArray, encoded: String): Boolean {

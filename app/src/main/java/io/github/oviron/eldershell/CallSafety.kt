@@ -8,8 +8,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.Parcelable
+import android.util.Log
 import android.provider.ContactsContract
 import android.provider.Telephony
 import android.service.notification.NotificationListenerService
@@ -121,7 +124,11 @@ class ElderCallScreeningService : CallScreeningService() {
 }
 
 internal object SmsOtpDetector {
-    private val hint = Regex("(?iuU)\\b(?:код\\p{L}*|code|otp|passcode|verification)\\b")
+    // Android ICU rejects (?U), while JVM \b is ASCII-only without (?U); use explicit Unicode word boundaries.
+    private val hint = Regex(
+        """(?<![\p{L}\p{N}_])(?:код\p{L}*|code|otp|passcode|verification)(?![\p{L}\p{N}_])""",
+        RegexOption.IGNORE_CASE
+    )
     private val digits = Regex("(?<![0-9])[0-9]{4,8}(?![0-9])")
     fun matches(text: String): Boolean = hint.containsMatchIn(text) && digits.containsMatchIn(text)
 }
@@ -141,12 +148,14 @@ class ElderNotificationListenerService : NotificationListenerService() {
     private val alerts = mutableMapOf<String, Long>()
 
     override fun onListenerConnected() {
-        createDeviceProtectedStorageContext().filesDir.resolve("nls.connected").writeText("connected")
-        activeNotifications.orEmpty().forEach(::onNotificationPosted)
+        runCatching { createDeviceProtectedStorageContext().filesDir.resolve("nls.connected").writeText("connected") }
+        val active: Array<out StatusBarNotification> =
+            runCatching { activeNotifications.orEmpty() }.getOrNull() ?: emptyArray<StatusBarNotification>()
+        active.forEach(::onNotificationPosted)
     }
 
     override fun onListenerDisconnected() {
-        createDeviceProtectedStorageContext().filesDir.resolve("nls.connected").delete()
+        runCatching { createDeviceProtectedStorageContext().filesDir.resolve("nls.connected").delete() }
         CallCards.calls.value = emptyList()
         CallCards.otp.value = 0
         alerts.clear()
@@ -158,6 +167,11 @@ class ElderNotificationListenerService : NotificationListenerService() {
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification) {
+        // A malformed notification must never crash the main process (it hosts HOME).
+        runCatching { handle(sbn) }.onFailure { Log.w("ElderNls", "Notification skipped: ${it.javaClass.simpleName}") }
+    }
+
+    private fun handle(sbn: StatusBarNotification) {
         if (!PolicyManager(this).isOwner) return
         val extras = sbn.notification.extras
         val config = ConfigStore(this).current()
@@ -186,10 +200,7 @@ class ElderNotificationListenerService : NotificationListenerService() {
         }
 
         if (config.antiFraud.smsCodeAlertEnabled && sbn.packageName == Telephony.Sms.getDefaultSmsPackage(this)) {
-            val messages = Notification.MessagingStyle.Message.getMessagesFromBundleArray(
-                extras.getParcelableArray(Notification.EXTRA_MESSAGES, android.os.Bundle::class.java)
-            )
-            val message = messages.lastOrNull()
+            val message = lastMessage(extras)
             val text = message?.text ?: extras.getCharSequence(Notification.EXTRA_TEXT) ?: ""
             val messageAt = message?.timestamp ?: sbn.postTime
             if (SmsOtpDetector.matches(text.toString()) && alerts[sbn.key] != messageAt) {
@@ -200,6 +211,15 @@ class ElderNotificationListenerService : NotificationListenerService() {
             }
         }
     }
+
+    // The typed getParcelableArray(key, Bundle::class.java) can fail with ClassCastException because the
+    // framework stores Parcelable[]; read untyped and keep only Bundle elements.
+    @Suppress("DEPRECATION")
+    private fun lastMessage(extras: Bundle): Notification.MessagingStyle.Message? = runCatching {
+        val bundles = extras.getParcelableArray(Notification.EXTRA_MESSAGES)
+            ?.filterIsInstance<Bundle>()?.toTypedArray<Parcelable>()
+        Notification.MessagingStyle.Message.getMessagesFromBundleArray(bundles).lastOrNull()
+    }.getOrNull()
 
     private fun findCallAction(notification: Notification, labels: Set<String>): PendingIntent? =
         notification.actions.orEmpty().singleOrNull {

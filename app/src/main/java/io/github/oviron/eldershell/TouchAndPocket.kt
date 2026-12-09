@@ -17,12 +17,28 @@ import androidx.core.content.ContextCompat
 import io.github.oviron.eldershell.dpc.PolicyManager
 import kotlin.math.hypot
 
-internal class TremorTouchLogic(private val settings: UiSettings) {
+/**
+ * Debounce shared by every guarded control of one screen: after any accepted press, presses on *other*
+ * controls are blocked too (UX spec §2.4), so two tiles cannot fire within the cooldown.
+ */
+internal class ClickCooldown {
+    private var lastAccepted: Long? = null
+
+    fun tryAccept(now: Long, cooldownMs: Long): Boolean {
+        if (lastAccepted?.let { now - it < cooldownMs } == true) return false
+        lastAccepted = now
+        return true
+    }
+}
+
+internal class TremorTouchLogic(
+    private val settings: UiSettings,
+    private val cooldown: ClickCooldown = ClickCooldown()
+) {
     private var started = 0L
     private var x = 0f
     private var y = 0f
     private var valid = false
-    private var lastAccepted: Long? = null
 
     fun down(now: Long, x: Float, y: Float, finger: Boolean) {
         started = now
@@ -39,18 +55,12 @@ internal class TremorTouchLogic(private val settings: UiSettings) {
 
     fun up(now: Long, x: Float, y: Float, finger: Boolean, inside: Boolean): Boolean {
         move(x, y, finger)
-        val accepted = valid && inside && now - started >= settings.tremorMinDurationMs &&
-            lastAccepted?.let { now - it >= settings.clickCooldownMs } != false
+        val gesture = valid && inside && now - started >= settings.tremorMinDurationMs
         cancel()
-        if (accepted) lastAccepted = now
-        return accepted
+        return gesture && cooldown.tryAccept(now, settings.clickCooldownMs)
     }
 
-    fun acceptAlternative(now: Long): Boolean {
-        if (lastAccepted?.let { now - it < settings.clickCooldownMs } == true) return false
-        lastAccepted = now
-        return true
-    }
+    fun acceptAlternative(now: Long): Boolean = cooldown.tryAccept(now, settings.clickCooldownMs)
 }
 
 internal class PocketGuard(private val activity: Activity) : SensorEventListener {
@@ -61,6 +71,8 @@ internal class PocketGuard(private val activity: Activity) : SensorEventListener
     private var near = false
     private var blocked = false
     private var running = false
+    /** Cached on start(): dispatchTouchEvent must not issue a DPM binder call per MotionEvent. */
+    private var guarding = false
     private val lock = Runnable {
         blocked = true
         policy.lockScreen()
@@ -75,6 +87,10 @@ internal class PocketGuard(private val activity: Activity) : SensorEventListener
     fun start() {
         if (running) return
         running = true
+        // The activity is stopped while the screen is off, so SCREEN_ON is usually missed by the receiver;
+        // becoming visible again is the wake moment.
+        wakeTime = SystemClock.elapsedRealtime()
+        guarding = policy.isOwner && !policy.maintenance
         ContextCompat.registerReceiver(activity, receiver, IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_ON)
             addAction(Intent.ACTION_SCREEN_OFF)
@@ -93,14 +109,14 @@ internal class PocketGuard(private val activity: Activity) : SensorEventListener
     }
 
     fun suppressTouches(): Boolean =
-        policy.isOwner && !policy.maintenance && (blocked || SystemClock.elapsedRealtime() - wakeTime < 300)
+        (blocked || SystemClock.elapsedRealtime() - wakeTime < WAKE_IGNORE_MS) && guarding
 
     override fun onAccuracyChanged(sensor: Sensor, accuracy: Int) = Unit
 
     override fun onSensorChanged(event: SensorEvent) {
         val covered = event.values[0] < minOf(5f, event.sensor.maximumRange)
         if (!covered) reset()
-        else if (!near && policy.isOwner && !policy.maintenance) {
+        else if (!near && guarding) {
             near = true
             handler.postDelayed(lock, 1500)
         }
@@ -110,6 +126,10 @@ internal class PocketGuard(private val activity: Activity) : SensorEventListener
         near = false
         blocked = false
         handler.removeCallbacks(lock)
+    }
+
+    private companion object {
+        const val WAKE_IGNORE_MS = 300L
     }
 }
 

@@ -50,6 +50,14 @@ internal class CrashGuard(private val context: Context) {
 
     val fallback: Boolean get() = prefs.getInt("count", 0) > 3
 
+    /**
+     * Called after HOME stayed resumed for [STABLE_UPTIME_MS]. Without this the Safe Fallback Screen would
+     * persist forever after a crash burst, because the counter only resets on a later, isolated crash.
+     */
+    fun markStable() {
+        if (prefs.getInt("count", 0) != 0) prefs.edit().putInt("count", 0).apply()
+    }
+
     fun record() {
         val now = System.currentTimeMillis()
         val previous = prefs.getLong("last", 0)
@@ -61,5 +69,9 @@ internal class CrashGuard(private val context: Context) {
         )
         context.getSystemService(AlarmManager::class.java)
             .set(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + 1000, restart)
+    }
+
+    companion object {
+        const val STABLE_UPTIME_MS = 60_000L
     }
 }

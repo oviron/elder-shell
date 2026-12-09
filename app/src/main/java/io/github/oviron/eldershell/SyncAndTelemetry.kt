@@ -349,9 +349,12 @@ class SyncAndTelemetryService : Service() {
         if (url.isNotBlank() && BuildConfig.CONFIG_PUBLIC_KEY.isNotBlank()) {
             try {
                 val response = readPayload(url, 512 * 1024, signatureRequired = true)
-                config = store.update(response.body, response.signature)
-                TelemetryQueue(this).add("CONFIG_APPLIED")
-                sendBroadcast(Intent(this, PolicyRefreshReceiver::class.java))
+                val update = store.update(response.body, response.signature)
+                config = update.config
+                if (update.changed) {
+                    TelemetryQueue(this).add("CONFIG_APPLIED")
+                    sendBroadcast(Intent(this, PolicyRefreshReceiver::class.java))
+                }
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
                 TelemetryQueue(this).add("CONFIG_REJECTED")

@@ -84,7 +84,8 @@ run shell settings put secure double_tap_to_wake 0
 run shell settings put secure doze_pulse_on_pick_up 0
 run shell settings put secure lockscreen_show_controls 0
 run shell settings put secure lockscreen_show_wallet 0
-run shell settings put secure incall_power_button_behavior 0
+# AOSP: 1 = power button only turns the screen off during a call, 2 = power button hangs up.
+run shell settings put secure incall_power_button_behavior 1
 run shell settings put secure emergency_gesture_enabled 0
 run shell settings put global low_power_trigger_level 0
 run shell settings put system haptic_feedback_enabled 1

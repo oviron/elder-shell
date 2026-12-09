@@ -79,6 +79,46 @@ class LogicTest {
         assertFalse(SmsOtpDetector.matches("Code 123456789"))
     }
 
+    @Test
+    fun otpDetectionIgnoresCaseForCyrillicAndLatin() {
+        assertTrue(SmsOtpDetector.matches("КОД ДЛЯ ВХОДА 4821"))
+        assertTrue(SmsOtpDetector.matches("Ваш кОд: 90210"))
+        assertTrue(SmsOtpDetector.matches("Никому не сообщайте код 5521"))
+        assertTrue(SmsOtpDetector.matches("Кодовое слово 7788"))
+        assertTrue(SmsOtpDetector.matches("YOUR OTP IS 778899"))
+        assertTrue(SmsOtpDetector.matches("Passcode: 1234"))
+        // Word boundary: "код"/"code" inside another word is not a hint.
+        assertFalse(SmsOtpDetector.matches("Декодер ТВ 1234"))
+        assertFalse(SmsOtpDetector.matches("decode 1234"))
+        assertFalse(SmsOtpDetector.matches("Код без цифр"))
+    }
+
+    @Test
+    fun confirmationButtonNamesTheContact() {
+        assertEquals("ПОЗВОНИТЬ СЫНУ", callButtonLabel("Позвонить Сыну"))
+        assertEquals("ПОЗВОНИТЬ МАМА", callButtonLabel("Мама"))
+        assertEquals("ПОЗВОНИТЬ ВРАЧУ", callButtonLabel("позвонить: врачу"))
+        assertEquals("ПОЗВОНИТЬ", callButtonLabel("Позвонить"))
+    }
+
+    @Test
+    fun cooldownIsSharedBetweenControlsOfOneScreen() {
+        val shared = ClickCooldown()
+        val first = TremorTouchLogic(UiSettings(), shared)
+        val second = TremorTouchLogic(UiSettings(), shared)
+        first.down(0, 0f, 0f, true)
+        assertTrue(first.up(100, 0f, 0f, true, true))
+        second.down(200, 0f, 0f, true)
+        assertFalse(second.up(1599, 0f, 0f, true, true))
+        assertFalse(second.acceptAlternative(1599))
+        second.down(1600, 0f, 0f, true)
+        assertTrue(second.up(1700, 0f, 0f, true, true))
+        // A rejected gesture (too short) must not consume or restart the cooldown.
+        first.down(3300, 0f, 0f, true)
+        assertFalse(first.up(3310, 0f, 0f, true, true))
+        assertTrue(first.acceptAlternative(3320))
+    }
+
     private fun exampleConfig(version: Long) = ElderConfig(
         version = version,
         tiles = listOf(Tile("emergency", TileType.EMERGENCY_DIAL, "Emergency")) +

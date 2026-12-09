@@ -28,7 +28,8 @@
     - `dpm.setScreenCaptureDisabled(admin, true)` (по умолчанию включено; временно снимается администратором по таймеру на время сессии удалённой помощи и возвращается при перезагрузке/таймауте).
     - `dpm.setPermittedInputMethods(admin, listOf("com.google.android.inputmethod.latin"))` (фиксирует Gboard, исключает сторонние клавиатуры).
     - `dpm.setFactoryResetProtectionPolicy(admin, policy)` (привязка к админ-аккаунту из конфига против сброса через recovery).
-    - `UserManager` ограничения: `DISALLOW_FACTORY_RESET`, `DISALLOW_SAFE_BOOT`, `DISALLOW_INSTALL_APPS`, `DISALLOW_INSTALL_UNKNOWN_SOURCES_GLOBALLY`, `DISALLOW_UNINSTALL_APPS`, `DISALLOW_MODIFY_ACCOUNTS`, `DISALLOW_ADD_USER`, `DISALLOW_CONFIG_WIFI`, `DISALLOW_CONFIG_CREDENTIALS`, `DISALLOW_CONFIG_DATE_TIME`, `DISALLOW_SYSTEM_ERROR_DIALOGS`, `DISALLOW_USB_FILE_TRANSFER`.
+    - `UserManager` ограничения: `DISALLOW_FACTORY_RESET`, `DISALLOW_SAFE_BOOT`, `DISALLOW_INSTALL_UNKNOWN_SOURCES_GLOBALLY`, `DISALLOW_UNINSTALL_APPS`, `DISALLOW_MODIFY_ACCOUNTS`, `DISALLOW_ADD_USER`, `DISALLOW_CONFIG_WIFI`, `DISALLOW_CONFIG_CREDENTIALS`, `DISALLOW_CONFIG_DATE_TIME`, `DISALLOW_SYSTEM_ERROR_DIALOGS`, `DISALLOW_USB_FILE_TRANSFER`. **`DISALLOW_INSTALL_APPS` не выставляется** (и снимается, если был выставлен ранее): оно блокирует установку через `PackageInstaller` и самим Device Owner, и Play Store.
+    - `dpm.setPermissionGrantState(..., PERMISSION_GRANT_STATE_GRANTED)` для `CALL_PHONE`, `READ_CONTACTS`, `READ_PHONE_STATE`, `READ_MEDIA_IMAGES`, `POST_NOTIFICATIONS` (без системных диалогов и частичного доступа к фото).
 
 ### 2.2. Трёхуровневый безопасный откат без сброса
 1. **Build flavor `pilot` (`android:testOnly="true"`):** установка через `adb install -t -g`, снятие `adb shell dpm remove-active-admin <pkg>/.dpc.ElderDeviceAdminReceiver`.
@@ -82,5 +83,6 @@
 2. **НЕ включать `LOCK_TASK_FEATURE_BLOCK_ACTIVITY_START_IN_TASK`:** ломает выбор фото (`media.module`), камеру и диалоги разрешений (`permissioncontroller`) внутри разрешённых мессенджеров.
 3. **НЕ реализовывать `InCallService` и НЕ использовать `TelecomManager.acceptRingingCall()` / `endCall()`:** ломает экстренные вызовы 112 / VoWiFi, не работает для VoIP (`call.isSelfManaged()`) и сбрасывает активный вызов при втором входящем.
 4. **НЕ использовать `AccessibilityService`:** триггерит антифрод банковских приложений и хрупко ломается при обновлениях мессенджеров.
-5. **НЕ включать `incall_power_button_behavior`:** пожилые случайно сбрасывают разговор при попытке разбудить экран кнопкой питания.
+5. **`incall_power_button_behavior = 1`, НЕ `2` (hang up):** пожилые случайно сбрасывают разговор при попытке разбудить экран кнопкой питания. Значение `0` в AOSP недопустимо.
 6. **НЕ скрывать Play Store и системный лаунчер через `setApplicationHidden`:** скрытый Play блокирует обновление WebView и приводит к тупику при принудительном устаревании WhatsApp; скрытый системный лаунчер убирает страховку при краше HOME.
+7. **НЕ выставлять `UserManager.DISALLOW_INSTALL_APPS`:** блокирует `PackageInstaller` самого Device Owner и обновления из Play.

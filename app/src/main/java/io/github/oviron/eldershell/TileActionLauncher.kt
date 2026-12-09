@@ -1,11 +1,13 @@
 package io.github.oviron.eldershell
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.ContentUris
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Bundle
 import android.provider.ContactsContract
 import android.telecom.TelecomManager
 import android.widget.Toast
@@ -17,12 +19,7 @@ internal class TileActionLauncher(private val activity: Activity) {
     suspend fun open(tile: Tile, config: ElderConfig) {
         val handled = runCatching {
             when (tile.type) {
-                TileType.CALL_PHONE -> {
-                    val dialer = activity.getSystemService(TelecomManager::class.java).defaultDialerPackage
-                    val intent = Intent(Intent.ACTION_CALL, Uri.fromParts("tel", tile.phone, null))
-                    if (dialer != null) intent.setPackage(dialer)
-                    activity.startActivity(intent)
-                }
+                TileType.CALL_PHONE -> placeCall(tile.phone)
                 TileType.EMERGENCY_DIAL -> {
                     activity.startActivity(Intent(Intent.ACTION_DIAL, Uri.fromParts("tel", "112", null)))
                 }
@@ -43,6 +40,22 @@ internal class TileActionLauncher(private val activity: Activity) {
             }
         }
         if (handled.isFailure) message("Действие недоступно")
+    }
+
+    /**
+     * ACTION_CALL is handled by Telecom (com.android.server.telecom), not by the dialer package, so the
+     * intent must not be pinned to defaultDialerPackage. Telecom then shows the default dialer's in-call UI.
+     */
+    @SuppressLint("MissingPermission") // CALL_PHONE is checked right before placeCall().
+    private fun placeCall(phone: String) {
+        val uri = Uri.fromParts("tel", phone, null)
+        if (activity.checkSelfPermission(Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED) {
+            val placed = runCatching {
+                activity.getSystemService(TelecomManager::class.java).placeCall(uri, Bundle.EMPTY)
+            }.isSuccess
+            if (placed) return
+        }
+        activity.startActivity(Intent(Intent.ACTION_CALL, uri))
     }
 
     private suspend fun openMessenger(tile: Tile, config: ElderConfig) {

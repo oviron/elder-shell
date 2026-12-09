@@ -33,6 +33,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
@@ -86,7 +87,8 @@ private fun GuardedButton(
     image: Bitmap? = null,
     onClick: () -> Unit
 ) {
-    val logic = remember(settings) { TremorTouchLogic(settings) }
+    val cooldown = LocalClickCooldown.current
+    val logic = remember(settings, cooldown) { TremorTouchLogic(settings, cooldown) }
     val action by rememberUpdatedState(onClick)
     val density = LocalDensity.current
     val view = LocalView.current
@@ -140,26 +142,52 @@ private fun GuardedButton(
     }
 }
 
+/** One debounce per screen; must be provided, there is intentionally no process-wide default. */
+private val LocalClickCooldown = staticCompositionLocalOf<ClickCooldown> {
+    error("ClickCooldown is provided by ElderSurface")
+}
+
 @Composable
 private fun ElderSurface(content: @Composable () -> Unit) {
-    MaterialTheme(colorScheme = darkColorScheme(background = Color(0xFF121722))) {
-        Surface(modifier = Modifier.fillMaxSize()) { content() }
+    val cooldown = remember { ClickCooldown() }
+    CompositionLocalProvider(LocalClickCooldown provides cooldown) {
+        MaterialTheme(colorScheme = darkColorScheme(background = Color(0xFF121722))) {
+            Surface(modifier = Modifier.fillMaxSize()) { content() }
+        }
     }
 }
 
 private data class PendingCall(val tile: Tile, val confirmAtTop: Boolean)
 
+private val leadingCallVerb = Regex("""^\s*позвонить[\s:,.-]*""", RegexOption.IGNORE_CASE)
+
+/** "Позвонить Сыну" -> "ПОЗВОНИТЬ СЫНУ", "Мама" -> "ПОЗВОНИТЬ МАМА" (UX spec §3: "ПОЗВОНИТЬ [ИМЯ]"). */
+internal fun callButtonLabel(tileLabel: String): String {
+    val name = tileLabel.replace(leadingCallVerb, "").trim()
+    return if (name.isEmpty()) "ПОЗВОНИТЬ" else "ПОЗВОНИТЬ ${name.uppercase(Locale.forLanguageTag("ru"))}"
+}
+
 class HomeActivity : GuardedActivity() {
     private val policy by lazy { PolicyManager(this) }
     private var initialSyncDone = false
+    private var lastPolicyApply: Long? = null
+    private val stabilityHandler = Handler(Looper.getMainLooper())
+    private val markStable = Runnable { runCatching { CrashGuard(this).markStable() } }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent { ElderSurface { Home() } }
     }
 
+    override fun onPause() {
+        stabilityHandler.removeCallbacks(markStable)
+        super.onPause()
+    }
+
     override fun onResume() {
         super.onResume()
+        stabilityHandler.removeCallbacks(markStable)
+        stabilityHandler.postDelayed(markStable, CrashGuard.STABLE_UPTIME_MS)
         refreshPolicy()
         if (!initialSyncDone) {
             val users = getSystemService(android.os.UserManager::class.java)
@@ -173,10 +201,22 @@ class HomeActivity : GuardedActivity() {
     private fun refreshPolicy() {
         if (!policy.isOwner || policy.maintenance) return
         val tasks = getSystemService(ActivityManager::class.java)
-        if (tasks.lockTaskModeState == ActivityManager.LOCK_TASK_MODE_NONE) {
+        if (tasks.lockTaskModeState != ActivityManager.LOCK_TASK_MODE_NONE) return
+        // Re-applying every policy is dozens of binder calls; while Lock Task cannot be entered this
+        // runs from the 1 s loop, so apply() is throttled and only startLockTask() is retried.
+        val now = SystemClock.elapsedRealtime()
+        if (lastPolicyApply?.let { now - it < POLICY_RETRY_MS } != true) {
+            lastPolicyApply = now
             policy.apply()
-            val dpm = getSystemService(android.app.admin.DevicePolicyManager::class.java)
-            if (dpm.isLockTaskPermitted(packageName)) startLockTask()
+        }
+        val dpm = getSystemService(android.app.admin.DevicePolicyManager::class.java)
+        if (dpm.isLockTaskPermitted(packageName)) {
+            try {
+                startLockTask()
+            } catch (error: RuntimeException) {
+                // e.g. IllegalArgumentException "Invalid task, not in foreground" during transitions.
+                android.util.Log.w("ElderHome", "startLockTask rejected: ${error.javaClass.simpleName}")
+            }
         }
     }
 
@@ -228,7 +268,7 @@ class HomeActivity : GuardedActivity() {
                 val confirm = if (call.confirmAtTop) Alignment.TopCenter else Alignment.BottomCenter
                 val cancel = if (call.confirmAtTop) Alignment.BottomCenter else Alignment.TopCenter
                 GuardedButton("ОТМЕНА", Modifier.align(cancel).fillMaxWidth().height(96.dp)) { pendingCall = null }
-                GuardedButton("ПОЗВОНИТЬ", Modifier.align(confirm).fillMaxWidth().height(96.dp), green, config.ui) {
+                GuardedButton(callButtonLabel(tile.label), Modifier.align(confirm).fillMaxWidth().height(96.dp), green, config.ui) {
                     pendingCall = null
                     scope.launch { launcher.open(tile, config) }
                 }
@@ -344,6 +384,7 @@ class HomeActivity : GuardedActivity() {
 
     private companion object {
         val callTiles = setOf(TileType.CALL_PHONE, TileType.WHATSAPP_CALL, TileType.TELEGRAM_CALL)
+        const val POLICY_RETRY_MS = 30_000L
     }
 }
 
@@ -436,7 +477,7 @@ class ReadOnlyPhotosActivity : GuardedActivity() {
                 val photos by produceState(emptyList<Uri>(), permissionVersion) {
                     value = withContext(Dispatchers.IO) { photos() }
                 }
-                var index by remember { mutableIntStateOf(0) }
+                var index by rememberSaveable { mutableIntStateOf(0) }
                 val current = photos.getOrNull(index.coerceAtMost(photos.lastIndex))
                 val bitmap by produceState<Bitmap?>(null, current) {
                     value = withContext(Dispatchers.IO) {
