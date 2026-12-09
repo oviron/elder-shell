@@ -65,6 +65,16 @@
 
 ---
 
+## Документация проекта
+
+- [Техническая архитектура и инварианты AOSP 14](docs/ARCHITECTURE.md)
+- [Спецификация UX, моторики и системных настроек](docs/UX-AND-MOTOR-SPEC.md)
+- [Спецификация Ed25519-конфига, обновлений и телеметрии](docs/CONFIG-AND-TELEMETRY-SPEC.md)
+- [Роадмап разработки и чек-лист приёмки (`M0`–`M4`)](docs/ROADMAP.md)
+- [Конкуренты, аналоги и первоисточники](docs/COMPETITORS-AND-REFERENCES.md)
+
+---
+
 ## Лицензия
 
 MIT ([LICENSE](LICENSE))

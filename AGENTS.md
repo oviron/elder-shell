@@ -16,11 +16,15 @@
 
 ## Карта источников
 
-- Архитектура и протоколы исследования: `.meta/architecture.md`, `.meta/research-rounds.md`
-- Роадмап и майлстоуны (`M0`–`M4`): `.meta/roadmap.md`
-- Разбор конкурентов и первоисточников AOSP: `.meta/competitors-and-references.md`
+- Архитектура и инварианты реализации: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- Спецификация UI, моторики, карманной защиты и системных настроек: [docs/UX-AND-MOTOR-SPEC.md](docs/UX-AND-MOTOR-SPEC.md)
+- JSON-схемы Ed25519-конфига, обновлений и телеметрии: [docs/CONFIG-AND-TELEMETRY-SPEC.md](docs/CONFIG-AND-TELEMETRY-SPEC.md)
+- Роадмап автономной разработки и приёмки: [docs/ROADMAP.md](docs/ROADMAP.md)
+- Конкуренты и первоисточники AOSP 14: [docs/COMPETITORS-AND-REFERENCES.md](docs/COMPETITORS-AND-REFERENCES.md)
+- Личный локальный контекст (опционально, вне git): `.meta/README.md`
 
 ## Проверки
 
-- Пока код не создан (этап `M0`): проверка приватности публичных файлов перед коммитом (`git ls-files`, `git check-ignore .meta`).
-- После появления Android-проекта: сборка APK, установка через `adb install -t -g`, проверка `dpm set-device-owner`, `dumpsys activity activities | grep mLockTaskModeState` (`LOCKED`), тест входящих/исходящих звонков в Lock Task.
+- Пока код не создан: проверка приватности публичных файлов перед коммитом (`git ls-files`, `git check-ignore .meta`).
+- После создания Android-проекта: `./gradlew testDebugUnitTest`, `./gradlew lintDebug`, `./gradlew assembleDebug`, проверка скриптов `bash -n scripts/*.sh`.
+- На физическом устройстве (после облачной сборки): установка через `adb install -t -g`, `dpm set-device-owner`, `dumpsys activity activities | grep mLockTaskModeState` (`LOCKED`), тест входящих/исходящих звонков в Lock Task.
