@@ -1,0 +1,202 @@
+package io.github.oviron.eldershell
+
+import android.content.Context
+import android.util.AtomicFile
+import java.net.URI
+import java.security.KeyFactory
+import java.security.MessageDigest
+import java.security.Signature
+import java.security.spec.X509EncodedKeySpec
+import java.util.Base64
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.PBEKeySpec
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+
+@Serializable
+data class ElderConfig(
+    val version: Long,
+    val updatedAt: String = "",
+    val adminPinHash: String = "",
+    val frpAccounts: List<String> = emptyList(),
+    val telemetry: TelemetrySettings = TelemetrySettings(),
+    val lockTask: LockTaskSettings = LockTaskSettings(),
+    val antiFraud: AntiFraudSettings = AntiFraudSettings(),
+    val ui: UiSettings = UiSettings(),
+    val tiles: List<Tile>
+)
+
+@Serializable
+data class TelemetrySettings(
+    val endpointUrl: String = "",
+    val configUrl: String = "",
+    val updateManifestUrl: String = "",
+    val heartbeatIntervalMinutes: Int = 15,
+    val authToken: String = ""
+)
+
+@Serializable
+data class LockTaskSettings(
+    val allowedPackages: List<String> = emptyList(),
+    val screenCaptureDisabled: Boolean = true,
+    val screenCaptureUnlockUntilEpochMs: Long = 0
+)
+
+@Serializable
+data class AntiFraudSettings(
+    val callScreeningEnabled: Boolean = true,
+    val waitCallWindowMinutes: Int = 60,
+    val waitCallMaxPerDay: Int = 3,
+    val remoteWaitCallUntilEpochMs: Long = 0,
+    val allowedCountryPrefix: String = "+7",
+    val trustedNumbers: List<String> = emptyList(),
+    val smsCodeAlertEnabled: Boolean = true
+)
+
+@Serializable
+data class UiSettings(
+    val columns: Int = 2,
+    val requireCallConfirmation: Boolean = true,
+    val confirmTimeoutSeconds: Int = 10,
+    val tremorMinDurationMs: Long = 80,
+    val tremorMoveSlopDp: Float = 48f,
+    val clickCooldownMs: Long = 1500
+)
+
+@Serializable
+enum class TileType {
+    CALL_PHONE, WHATSAPP_CALL, WHATSAPP_CHAT, TELEGRAM_CALL, TELEGRAM_CHAT,
+    LAUNCH_APP, BUILT_IN_PHOTOS, EMERGENCY_DIAL, WAIT_FOR_CALL_TOGGLE
+}
+
+@Serializable
+data class Tile(
+    val id: String,
+    val type: TileType,
+    val label: String,
+    val phone: String = "",
+    val telegramUsername: String = "",
+    val telegramUserId: String = "",
+    val preferDirectCall: Boolean = false,
+    val packageName: String = "",
+    val photoUrl: String = "",
+    val photoSha256: String = "",
+    val colorHex: String = "#1B5E20"
+)
+
+internal val configJson = Json { ignoreUnknownKeys = true }
+internal val packagePattern = Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+")
+internal val digestPattern = Regex("[0-9a-fA-F]{64}")
+internal val numberPattern = Regex("\\+[1-9][0-9]{6,14}")
+
+internal fun httpsUrl(value: String): URI {
+    val uri = URI(value)
+    require(uri.scheme.equals("https", true) && uri.host != null && uri.userInfo == null && uri.fragment == null)
+    return uri
+}
+
+internal fun validateConfig(config: ElderConfig): ElderConfig {
+    require(config.version >= 0)
+    require(config.tiles.size in 6..15 && config.tiles.map(Tile::id).distinct().size == config.tiles.size)
+    require(config.ui.columns in 2..3 && config.tiles.size <= 5 * config.ui.columns)
+    require(config.ui.requireCallConfirmation && config.ui.confirmTimeoutSeconds == 10)
+    require(config.ui.tremorMinDurationMs >= 80 && config.ui.tremorMoveSlopDp in 1f..48f)
+    require(config.ui.clickCooldownMs in 1500..2000)
+    require(config.antiFraud.waitCallWindowMinutes in 1..60 && config.antiFraud.waitCallMaxPerDay in 1..3)
+    require(config.antiFraud.allowedCountryPrefix == "+7")
+    require(config.antiFraud.trustedNumbers.all(numberPattern::matches))
+    require(config.telemetry.heartbeatIntervalMinutes in 15..1440)
+    require(config.telemetry.authToken.none(Char::isISOControl))
+    require(config.lockTask.allowedPackages.all(packagePattern::matches))
+    require(config.tiles.any { it.type == TileType.CALL_PHONE || it.type == TileType.EMERGENCY_DIAL })
+    with(config.telemetry) {
+        listOf(endpointUrl, configUrl, updateManifestUrl).filter(String::isNotEmpty).forEach(::httpsUrl)
+    }
+    config.tiles.forEach { tile ->
+        require(tile.id.matches(Regex("[a-zA-Z0-9_-]{1,48}")) && tile.label.isNotBlank() && tile.label.length <= 60)
+        require(tile.colorHex.matches(Regex("#[0-9a-fA-F]{6}")))
+        if (tile.photoUrl.isNotEmpty()) {
+            httpsUrl(tile.photoUrl)
+            require(digestPattern.matches(tile.photoSha256))
+        }
+        when (tile.type) {
+            TileType.CALL_PHONE, TileType.WHATSAPP_CALL, TileType.WHATSAPP_CHAT ->
+                require(numberPattern.matches(tile.phone))
+            TileType.TELEGRAM_CALL, TileType.TELEGRAM_CHAT ->
+                require(tile.telegramUsername.matches(Regex("[A-Za-z0-9_]{5,32}")) ||
+                    tile.telegramUserId.matches(Regex("[0-9]{1,19}")))
+            TileType.LAUNCH_APP -> require(packagePattern.matches(tile.packageName))
+            else -> Unit
+        }
+    }
+    return config
+}
+
+object SignedConfigManager {
+    fun verify(payload: ByteArray, signature: String, publicKey: String) {
+        val key = KeyFactory.getInstance("Ed25519").generatePublic(
+            X509EncodedKeySpec(Base64.getDecoder().decode(publicKey))
+        )
+        val verifier = Signature.getInstance("Ed25519")
+        verifier.initVerify(key)
+        verifier.update(payload)
+        require(verifier.verify(Base64.getDecoder().decode(signature))) { "Invalid signature" }
+    }
+
+    fun decode(payload: ByteArray, signature: String, publicKey: String, minimumVersion: Long): ElderConfig {
+        verify(payload, signature, publicKey)
+        val candidate = validateConfig(configJson.decodeFromString<ElderConfig>(payload.decodeToString()))
+        require(candidate.version >= minimumVersion) { "Configuration downgrade" }
+        return candidate
+    }
+}
+
+class ConfigStore(context: Context) {
+    private val storage = context.createDeviceProtectedStorageContext()
+    private val file = AtomicFile(storage.filesDir.resolve("config.json"))
+
+    fun current(): ElderConfig = runCatching {
+        validateConfig(configJson.decodeFromString<ElderConfig>(file.baseFile.readText()))
+    }.getOrElse {
+        storage.assets.open("default_config.json").bufferedReader().use {
+            validateConfig(configJson.decodeFromString<ElderConfig>(it.readText()))
+        }
+    }
+
+    fun update(payload: ByteArray, signature: String): ElderConfig {
+        val config = SignedConfigManager.decode(payload, signature, BuildConfig.CONFIG_PUBLIC_KEY, current().version)
+        val output = file.startWrite()
+        try {
+            output.write(payload)
+            file.finishWrite(output)
+        } catch (error: Exception) {
+            file.failWrite(output)
+            throw error
+        }
+        return config
+    }
+}
+
+internal fun verifyPin(pin: CharArray, encoded: String): Boolean {
+    return try {
+        val parts = encoded.split('$')
+        require(parts.size == 4 && parts[0] == "pbkdf2-sha256")
+        val iterations = parts[1].toInt()
+        require(iterations in 100_000..1_000_000)
+        val decoder = Base64.getDecoder()
+        val salt = decoder.decode(parts[2])
+        val expected = decoder.decode(parts[3])
+        require(salt.size in 16..64 && expected.size == 32)
+        val spec = PBEKeySpec(pin, salt, iterations, 256)
+        try {
+            val actual = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec)
+            MessageDigest.isEqual(expected, actual.encoded)
+        } finally {
+            spec.clearPassword()
+        }
+    } catch (_: Exception) {
+        false
+    } finally {
+        pin.fill('\u0000')
+    }
+}

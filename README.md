@@ -2,7 +2,7 @@
 
 Радикальная оболочка и контроллер устройства (Device Owner + Lock Task Mode) для Android 14+ (OxygenOS / AOSP), превращающая обычный смартфон в максимально простой, предсказуемый и защищённый «телефон для пожилых» без разблокировки загрузчика и без root.
 
-> Статус: архитектура и исследование завершены (5 раундов проектирования), репозиторий готов к этапу реализации (`M0`).
+> Статус: исходники пилотного Android-приложения. Приёмка на OxygenOS 14 описана в [роадмапе](docs/ROADMAP.md).
 
 ## Зачем это нужно
 
@@ -74,6 +74,52 @@
 - [Конкуренты, аналоги и первоисточники](docs/COMPETITORS-AND-REFERENCES.md)
 
 ---
+
+## Сборка и разработка
+
+Требуются JDK 17 или 21, Android SDK Platform 34 и Build Tools 34.0.0. Укажите путь к SDK через `ANDROID_HOME` или локальный `sdk.dir`.
+
+```bash
+./gradlew testDebugUnitTest lintDebug assembleDebug
+```
+
+Сборка создаёт два Debug APK под `app/build/outputs/apk/`. Для стенда используйте `pilot/debug/app-pilot-debug.apk`, который помечен `testOnly` и поддерживает резервное снятие Device Owner. Чтобы собрать только этот APK, выполните `./gradlew assemblePilotDebug`. Вариант `production/debug/app-production-debug.apk` предназначен для проверки обычного манифеста.
+
+### Пилот на тестовом телефоне
+
+```bash
+scripts/provision.sh --dry-run app/build/outputs/apk/pilot/debug/app-pilot-debug.apk
+scripts/provision.sh app/build/outputs/apk/pilot/debug/app-pilot-debug.apk
+scripts/verify.sh
+```
+
+Проверьте команды с `--dry-run` перед установкой. Для двух подключённых устройств укажите `--serial`. Флаг `--oxygenos` включает настройки, специфичные для OEM. В штатной звонилке вручную включите режим ответа Single tap. Настройте Gboard и параметры автообновления Play Store на устройстве. После провижининга проверьте Lock Task, входящие и исходящие звонки, 112 и откат по [плану приёмки](docs/ROADMAP.md).
+
+Перед использованием убедитесь, что ADB остаётся доступным. Для отката через shell:
+
+```bash
+adb shell content call --uri content://io.github.oviron.eldershell.admin --method release
+```
+
+Резервная команда пилотных сборок:
+
+```bash
+adb shell dpm remove-active-admin io.github.oviron.eldershell/.dpc.ElderDeviceAdminReceiver
+```
+
+Меню администратора открывается удержанием часов три секунды и вводом PIN из подписанного конфига.
+
+### Подписанная конфигурация
+
+Встроенный конфиг включает базовые плитки для офлайн-запуска. Для удалённой конфигурации создайте Ed25519-ключ вне репозитория и передайте только публичный ключ и HTTPS-адрес сборке:
+
+```bash
+scripts/sign-config.py generate-key /path/outside/repository/config-key.pem
+./gradlew assemblePilotDebug -PelderConfigPublicKey="$ELDER_CONFIG_PUBLIC_KEY" -PelderConfigUrl="$ELDER_CONFIG_URL"
+scripts/sign-config.py sign /path/outside/repository/config-key.pem /path/to/config.json
+```
+
+Задайте `ELDER_CONFIG_PUBLIC_KEY` и `ELDER_CONFIG_URL` в оболочке перед сборкой. Сервер передаёт результат `sign` в заголовке `X-Signature` ответа с неизменёнными байтами JSON. Этот же формат подписи используется для манифеста обновлений. Формат PIN-хеша в конфиге — `pbkdf2-sha256$итерации$соль_base64$хеш_base64` с минимум 100 000 итераций и 32-байтным хешем. Операционные токены, личные данные и закрытый ключ храните вне Git.
 
 ## Лицензия
 

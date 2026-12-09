@@ -19,3 +19,6 @@ local.properties
 # OS
 .DS_Store
 Thumbs.db
+
+# Private local research and device configuration
+.meta/

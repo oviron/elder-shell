@@ -1,0 +1,12 @@
+{
+  "version": 0,
+  "tiles": [
+    {"id":"dial","type":"LAUNCH_APP","label":"Телефон","packageName":"com.google.android.dialer","colorHex":"#1B5E20"},
+    {"id":"photos","type":"BUILT_IN_PHOTOS","label":"Фотографии","colorHex":"#4A148C"},
+    {"id":"wait","type":"WAIT_FOR_CALL_TOGGLE","label":"Жду звонка","colorHex":"#924500"},
+    {"id":"whatsapp","type":"LAUNCH_APP","label":"WhatsApp","packageName":"com.whatsapp","colorHex":"#006044"},
+    {"id":"telegram","type":"LAUNCH_APP","label":"Telegram","packageName":"org.telegram.messenger","colorHex":"#0B5281"},
+    {"id":"emergency","type":"EMERGENCY_DIAL","label":"Экстренный вызов","colorHex":"#991B1B"}
+  ],
+  "lockTask":{"allowedPackages":["com.whatsapp","org.telegram.messenger"]}
+}
