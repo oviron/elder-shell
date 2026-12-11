@@ -359,6 +359,57 @@ class LogicTest {
         assertTrue(first.acceptAlternative(3320))
     }
 
+    @Test
+    fun signedCommandsRunOnceInOrderAndExpire() {
+        val pair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
+        val key = Base64.getEncoder().encodeToString(pair.public.encoded)
+        val now = 1_000_000_000L
+        val hour = 3_600_000L
+        val batch = CommandBatch(listOf(
+            RemoteCommand(10, CommandType.SUPPORT_START, now + hour, minutes = 120),
+            RemoteCommand(11, CommandType.REBOOT, now - 1),
+            RemoteCommand(12, CommandType.MESSAGE, now + hour, text = "Позвоню вечером", from = "Сын")
+        ))
+        val payload = configJson.encodeToString(batch).toByteArray()
+        val signature = sign(payload, pair.private)
+
+        // Expired REBOOT is skipped, the rest runs oldest first.
+        assertEquals(listOf(10L, 12L), commandsToRun(payload, signature, key, lastSeq = 0, now = now).map { it.seq })
+        // Already executed commands are never returned again (replay of the same file).
+        assertEquals(listOf(12L), commandsToRun(payload, signature, key, lastSeq = 10, now = now).map { it.seq })
+        assertEquals(emptyList<RemoteCommand>(), commandsToRun(payload, signature, key, lastSeq = 12, now = now))
+        // A file not signed by the administrator key is refused as a whole.
+        val other = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
+        assertThrows(IllegalArgumentException::class.java) {
+            commandsToRun(payload, sign(payload, other.private), key, lastSeq = 0, now = now)
+        }
+    }
+
+    @Test
+    fun malformedCommandsRejectTheWholeBatch() {
+        val pair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
+        val key = Base64.getEncoder().encodeToString(pair.public.encoded)
+        val now = 1_000_000_000L
+        val hour = 3_600_000L
+        fun run(vararg commands: RemoteCommand) {
+            val payload = configJson.encodeToString(CommandBatch(commands.toList())).toByteArray()
+            commandsToRun(payload, sign(payload, pair.private), key, lastSeq = 0, now = now)
+        }
+        // Out of order, too long lived, out-of-range durations, control characters in a message.
+        assertThrows(IllegalArgumentException::class.java) {
+            run(RemoteCommand(2, CommandType.SYNC, now + hour), RemoteCommand(1, CommandType.SYNC, now + hour))
+        }
+        assertThrows(IllegalArgumentException::class.java) { run(RemoteCommand(1, CommandType.SYNC, now + 25 * hour)) }
+        assertThrows(IllegalArgumentException::class.java) {
+            run(RemoteCommand(1, CommandType.SUPPORT_START, now + hour, minutes = MAX_SUPPORT_MINUTES + 1))
+        }
+        assertThrows(IllegalArgumentException::class.java) { run(RemoteCommand(1, CommandType.MAINTENANCE, now + hour)) }
+        assertThrows(IllegalArgumentException::class.java) {
+            run(RemoteCommand(1, CommandType.MESSAGE, now + hour, text = "a\u0007b"))
+        }
+        run(RemoteCommand(1, CommandType.MESSAGE, now + hour, text = "Две\nстроки"))
+    }
+
     private fun contact(id: String) = Contact(id, "Contact", "+79161234567")
 
     private fun exampleConfig(version: Long) = ElderConfig(

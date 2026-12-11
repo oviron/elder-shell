@@ -78,6 +78,14 @@ class HomeActivity : GuardedActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         homeRequests++
+        leaveLockTaskForMaintenance()
+    }
+
+    /** Remote MAINTENANCE (MaintenanceReceiver) or the admin menu: Lock Task can only be left by its activity. */
+    private fun leaveLockTaskForMaintenance() {
+        if (!policy.isOwner || !policy.maintenance) return
+        if (getSystemService(ActivityManager::class.java).lockTaskModeState == ActivityManager.LOCK_TASK_MODE_NONE) return
+        runCatching { stopLockTask() }
     }
 
     override fun onPause() {
@@ -92,6 +100,7 @@ class HomeActivity : GuardedActivity() {
             ?.requestDismissKeyguard(this, null)
         stabilityHandler.removeCallbacks(markStable)
         stabilityHandler.postDelayed(markStable, CrashGuard.STABLE_UPTIME_MS)
+        leaveLockTaskForMaintenance()
         refreshPolicy()
         if (!initialSyncDone) {
             val users = getSystemService(android.os.UserManager::class.java)
@@ -163,12 +172,17 @@ class HomeActivity : GuardedActivity() {
         var showPin by remember { mutableStateOf(false) }
         var showAdmin by remember { mutableStateOf(false) }
         var feedback by remember { mutableStateOf<String?>(null) }
+        var message by remember { mutableStateOf(FamilyMessages.current(this)) }
         val pinGate = remember { AdminPinGate.forDevice(this) }
         val window = remember { WaitCallWindow(this) }
         val scope = rememberCoroutineScope()
         val launcher = remember { TileActionLauncher(this) }
         LaunchedEffect(feedback) { if (feedback != null) { delay(FEEDBACK_VISIBLE_MS); feedback = null } }
-        LaunchedEffect(homeRequests) { folderOpen = false; pendingContact = null }
+        LaunchedEffect(homeRequests) {
+            folderOpen = false
+            pendingContact = null
+            message = withContext(Dispatchers.IO) { FamilyMessages.current(this@HomeActivity) }
+        }
         /** Shows "Открываем…/Звоним…" first: provisioning sets animation scales to 0, the switch is instant. */
         fun withFeedback(text: String?, action: suspend () -> Unit) {
             feedback = text
@@ -191,6 +205,7 @@ class HomeActivity : GuardedActivity() {
                 if (policy.isOwner && !policy.maintenance && hasWindowFocus()) refreshPolicy()
                 if (now / 1000 % 5 == 0L) {
                     config = withContext(Dispatchers.IO) { store.current() }
+                    message = withContext(Dispatchers.IO) { FamilyMessages.current(this@HomeActivity) }
                     fallback = CrashGuard(this@HomeActivity).fallback
                 }
             }
@@ -205,7 +220,13 @@ class HomeActivity : GuardedActivity() {
         }
         Box(Modifier.fillMaxSize()) {
             val contact = pendingContact
+            val note = message
             when {
+                note != null -> MessageScreen(note, config.ui) {
+                    FamilyMessages.dismiss(this@HomeActivity)
+                    message = null
+                    scope.launch(Dispatchers.IO) { TelemetryQueue(this@HomeActivity).add("MESSAGE_READ") }
+                }
                 contact != null -> {
                     LaunchedEffect(contact) { delay(config.ui.confirmTimeoutSeconds * 1000L); pendingContact = null }
                     BackHandler { pendingContact = null }

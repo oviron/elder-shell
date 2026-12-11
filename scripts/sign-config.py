@@ -4,8 +4,9 @@
 Commands:
   generate-key KEY            create a PKCS#8 PEM private key (mode 0600) and print the
                               Base64 DER SubjectPublicKeyInfo for -PelderConfigPublicKey
-  sign KEY PAYLOAD            validate the config schema and print the Base64 X-Signature over
-                              the exact file bytes (the app verifies the raw HTTP body)
+  sign KEY PAYLOAD            validate a config.json, update.json or commands.json and print the
+                              Base64 X-Signature over the exact file bytes (the app verifies the
+                              raw HTTP body)
   hash-pin [--iterations N]   read a PIN without echo and print adminPinHash in the format
                               pbkdf2-sha256$<iterations>$<base64 salt>$<base64 hash>
 
@@ -186,6 +187,27 @@ def validate_update_manifest(payload: bytes) -> dict:
     return manifest
 
 
+COMMAND_TYPES = {"REBOOT", "MAINTENANCE", "SUPPORT_START", "SUPPORT_STOP", "MESSAGE", "SYNC"}
+
+
+def validate_commands(batch: dict) -> dict:
+    """Mirrors validateCommand()/commandsToRun() in RemoteControl.kt (structure and order only)."""
+    commands = batch.get("commands")
+    if not isinstance(commands, list) or len(commands) > 32:
+        raise ToolError("'commands' must be a list of at most 32 commands")
+    previous = 0
+    for index, command in enumerate(commands):
+        if not isinstance(command, dict) or command.get("type") not in COMMAND_TYPES:
+            raise ToolError(f"command #{index}: unknown type")
+        seq = command.get("seq")
+        if isinstance(seq, bool) or not isinstance(seq, int) or seq <= previous:
+            raise ToolError(f"command #{index}: 'seq' must be a positive integer, increasing")
+        previous = seq
+        if not isinstance(command.get("expiresAtEpochMs"), int):
+            raise ToolError(f"command #{index}: 'expiresAtEpochMs' is required")
+    return batch
+
+
 def validate_payload(payload: bytes) -> dict:
     try:
         obj = json.loads(payload.decode("utf-8"), object_pairs_hook=unique_object, parse_constant=reject_constant)
@@ -193,6 +215,8 @@ def validate_payload(payload: bytes) -> dict:
         raise ToolError(f"invalid JSON: {error}") from error
     if isinstance(obj, dict) and "manifestVersion" in obj and "packages" in obj:
         return validate_update_manifest(payload)
+    if isinstance(obj, dict) and set(obj) == {"commands"}:
+        return validate_commands(obj)
     return validate_config(payload)
 
 
@@ -239,7 +263,7 @@ def main() -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     generate = commands.add_parser("generate-key", help="create a new Ed25519 signing key")
     generate.add_argument("key", type=Path)
-    signing = commands.add_parser("sign", help="validate and sign a config.json")
+    signing = commands.add_parser("sign", help="validate and sign a config, update manifest or command file")
     signing.add_argument("key", type=Path)
     signing.add_argument("payload", type=Path)
     pin = commands.add_parser("hash-pin", help="print an adminPinHash value")

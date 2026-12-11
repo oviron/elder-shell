@@ -137,7 +137,8 @@
 
 Вся телеметрия обезличена по содержимому: **никогда не передаются тексты SMS, тексты уведомлений, фото или полный журнал звонков**.
 
-### Формат пакета (`POST /api/v1/telemetry`)
+### Формат пакета (`POST <telemetry.endpointUrl>`, `Authorization: Bearer <telemetry.authToken>`)
+Все поля сериализуются, включая значения по умолчанию (`type` обязателен). `wifiIp` и `adbPort` заполняются только во время сеанса поддержки.
 ```json
 {
   "deviceId": "sha256-of-android-id-plus-salt",
@@ -154,6 +155,10 @@
   "callScreeningHeld": true,
   "networkType": "WIFI",
   "configVersion": 12,
+  "supportUntilEpochMs": 0,
+  "wirelessDebugging": false,
+  "wifiIp": "",
+  "adbPort": 0,
   "appVersions": {
     "io.github.oviron.eldershell": 100,
     "com.google.android.dialer": 20264708,
@@ -178,6 +183,8 @@
 - `SMS_CODE_ALERT_SHOWN` (факт срабатывания без самого кода!)
 - `CRASH_RECOVERY` (стектрейс падения UI)
 - `CONFIG_APPLIED` / `CONFIG_REJECTED`
+- `COMMAND_DONE` / `COMMAND_FAILED` (`seq`, `command`, `reason`), `COMMANDS_REJECTED` (файл команд не прошёл подпись или схему; один раз на каждое содержимое)
+- `SUPPORT_STARTED` (`minutes`) / `SUPPORT_STOPPED` (`reason`: `command` | `expired`), `MESSAGE_READ`
 
 События при отсутствии сети буферизуются в локальную очередь (Room/SQLite или файл-очередь) и досылаются при появлении связи.
 
@@ -187,3 +194,45 @@
 - Примеры: `UNKNOWN_CALL_BLOCKED {reason: hidden|short|ru|kz|foreign|other, decision}`, `CONFIG_REJECTED {reason: <класс исключения>}`, `CRASH_RECOVERY {exception, frame, crashCount}`, `BOOT_SELF_CHECK {trigger, isDeviceOwner, callScreeningHeld, nlsGranted}`.
 - `nlsConnected` в heartbeat означает реальное подключение слушателя (`onListenerConnected` в живом основном процессе), а не только выданное разрешение.
 - Пробуждение `:svc` в Doze: `WorkManager` `PeriodicWorkRequest` (15 мин, `NetworkType.CONNECTED`) отправляет запрос в `SyncAndTelemetryService`; сам синк выполняется только в `:svc`.
+
+---
+
+## 4. Удалённое управление (`commands.json`, сеанс поддержки)
+
+Администратор управляет телефоном с мака командой `scripts/elderctl.py`; сервер (`server/elder_hub.py`) только хранит и раздаёт файлы и принимает пульс. **Закрытый ключ Ed25519 есть только на маке**: взлом сервера не позволяет подделать ни конфиг, ни команду.
+
+### Что меняется удалённо
+- **Плитки, контакты, фото, адреса** — подписанный `config.json` (`elderctl.py publish-config`), фото — `elderctl.py upload` (адрес и SHA-256 для `photoUrl`/`photoSha256`).
+- **Установка и обновление приложений** — подписанный `update.json` (`elderctl.py publish-update`), APK — `elderctl.py upload`. Новое приложение ставится, если на него есть плитка `LAUNCH_APP` (или это `lockTask.allowedPackages` / `network.alwaysOnVpnPackage`).
+- **Команды** — подписанный `commands.json` (`elderctl.py send …`).
+- **Экран и полное управление** — сеанс поддержки + `scrcpy` (`elderctl.py screen`).
+
+### `commands.json`
+```json
+{"commands": [
+  {"seq": 1797006333122, "type": "MESSAGE", "expiresAtEpochMs": 1797092733122, "text": "Позвоню вечером", "from": "Сын"},
+  {"seq": 1797006490072, "type": "SUPPORT_START", "expiresAtEpochMs": 1797013690072, "minutes": 120}
+]}
+```
+- `REBOOT` — перезагрузка Device Owner (во время звонка платформа отказывает → `COMMAND_FAILED`).
+- `MAINTENANCE` (`minutes` 1–60) — снять Lock Task, шторку и запрет настроек Wi-Fi; по истечении всё возвращается само.
+- `SUPPORT_START` (`minutes` 1–240) / `SUPPORT_STOP` — сеанс поддержки (ниже).
+- `MESSAGE` (`text` ≤ 300, `from` ≤ 24) — полноэкранная записка на HOME до нажатия «ПОНЯТНО» (`MESSAGE_READ`).
+- `SYNC` — полная синхронизация сейчас.
+
+Правила приёма (`RemoteControl.kt`): подпись над точными байтами тела; `seq` строго возрастает внутри файла (CLI берёт миллисекунды времени); выполняются только `seq` больше последнего выполненного и с `expiresAtEpochMs` в будущем (не дальше 24 ч); последний `seq` сохраняется **до** выполнения, поэтому повтор файла или перезагрузка не запускают команду второй раз. Ошибка в одной команде отвергает весь файл.
+
+Опрос: каждые 10 с во время сеанса поддержки, раз в минуту при включённом экране, иначе раз в 15 минут; включение экрана — сразу.
+
+### Сеанс поддержки (экран через домашний роутер)
+1. `SUPPORT_START` → приложение (разрешение `WRITE_SECURE_SETTINGS`, выдаётся `pm grant` при провижининге) запоминает прежние `development_settings_enabled`/`adb_enabled` и включает `adb_wifi_enabled`.
+2. Пульс сразу сообщает `wirelessDebugging`, `wifiIp`, `adbPort` (порт TLS-adbd случайный при каждом включении).
+3. Мак: SSH-туннель через обратные каналы роутера (`-L 127.0.0.1:15555:<wifiIp>:<adbPort>`), `adb connect`, `scrcpy`.
+4. `SUPPORT_STOP` или истечение срока (в том числе найденное после перезагрузки) → беспроводная отладка выключается, прежние значения восстанавливаются: банковские приложения вне сеанса видят отладку в прежнем состоянии.
+
+Однократно на месте: сопрячь мак с телефоном (`adb pair` / ключ из USB-авторизации) и отметить **обе** домашние сети Wi-Fi как доверенные («Всегда разрешать в этой сети»). Иначе система показывает диалог SystemUI, Lock Task его блокирует, и отладка не включается (проверено на эмуляторе). Вне домашнего Wi-Fi экран недоступен, команды и конфиг работают в любой сети.
+
+### Сервер (`server/`)
+- `elder_hub.py`: всё под секретным префиксом пути (адрес-ключ: в `config.json` имена и номера семьи). Подписанные файлы хранятся как `<имя>.signed` — строка подписи и точные байты; замена одним `rename`, телефон никогда не видит тело со старой подписью. Пульс — `state/heartbeat.json`, события — `state/events.jsonl`.
+- `elder_hub_watch.py` (таймер, 5 мин): тревога, если пульса нет 60 минут, и короткие заметки о событиях в Telegram (`ELDER_NOTIFY_CMD`).
+

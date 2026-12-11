@@ -2,6 +2,9 @@
     <uses-feature android:name="android.hardware.telephony" android:required="false" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-permission android:name="android.permission.CAMERA" />
+    <!-- Granted once by `pm grant` at provisioning; only toggles wireless debugging for support sessions. -->
+    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS"
+        xmlns:tools="http://schemas.android.com/tools" tools:ignore="ProtectedPermissions" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
@@ -71,6 +74,7 @@
         </receiver>
         <receiver android:name=".CrashRecoveryReceiver" android:exported="false" android:directBootAware="true" />
         <receiver android:name=".PolicyRefreshReceiver" android:exported="false" />
+        <receiver android:name=".MaintenanceReceiver" android:exported="false" />
         <receiver android:name=".InstallResultReceiver" android:exported="false" android:process=":svc" />
         <provider android:name=".dpc.AdminReleaseProvider" android:authorities="${applicationId}.admin"
             android:exported="true" android:directBootAware="true" />

@@ -72,6 +72,8 @@ if [[ "$owners" != *"admin=$admin"* ]]; then
 fi
 run shell cmd role add-role-holder --user 0 android.app.role.CALL_SCREENING "$pkg"
 run shell cmd notification allow_listener "$listener" 0
+# Remote support sessions toggle wireless debugging (adb_wifi_enabled) themselves.
+run shell pm grant "$pkg" android.permission.WRITE_SECURE_SETTINGS
 if ! run shell cmd overlay enable-exclusive --user 0 --category com.android.internal.systemui.navbar.threebutton; then
   printf 'Three-button overlay unavailable. Enable three-button navigation in the OEM settings.\n' >&2
 fi

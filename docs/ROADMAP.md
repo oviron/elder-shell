@@ -32,6 +32,7 @@
 3. `SignedConfigManager`: загрузка `config.json`, проверка подписи Ed25519 (используя `Signature.getInstance("Ed25519")` в Android API 33+), защита от downgrade (`version`), откат к last-known-good.
 4. `SilentPackageUpdater`: загрузка `update.json` + проверка Ed25519 + SHA-256 + установка через `PackageInstaller` (`USER_ACTION_NOT_REQUIRED`).
 5. Процесс `:svc` (`SyncAndTelemetryService`): FGS `specialUse`, буфер событий в локальном хранилище, периодический heartbeat.
+6. Удалённое управление: подписанные команды (`commands.json`), сеанс поддержки (беспроводная отладка на время сеанса → `scrcpy` через обратные каналы домашнего роутера), сервер `server/elder_hub.py` и CLI `scripts/elderctl.py` (CONFIG-AND-TELEMETRY-SPEC §4).
 
 ### Этап D — Скрипты провижининга и автоматические проверки (`M0/M4` подготовка)
 1. Скрипты в `scripts/`:

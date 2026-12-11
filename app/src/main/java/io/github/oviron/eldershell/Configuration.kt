@@ -38,6 +38,8 @@ data class TelemetrySettings(
     val endpointUrl: String = "",
     val configUrl: String = "",
     val updateManifestUrl: String = "",
+    /** Signed remote commands (CONFIG-AND-TELEMETRY-SPEC §4). */
+    val commandsUrl: String = "",
     val heartbeatIntervalMinutes: Int = 15,
     val authToken: String = ""
 )
@@ -153,7 +155,7 @@ internal fun validateConfig(config: ElderConfig): ElderConfig {
     require(config.contacts.isNotEmpty() ||
         config.allTiles.any { it.type == TileType.DIALER || it.type == TileType.EMERGENCY_DIAL })
     with(config.telemetry) {
-        listOf(endpointUrl, configUrl, updateManifestUrl).filter(String::isNotEmpty).forEach(::httpsUrl)
+        listOf(endpointUrl, configUrl, updateManifestUrl, commandsUrl).filter(String::isNotEmpty).forEach(::httpsUrl)
     }
     config.contacts.forEach { contact ->
         require(contact.id.matches(idPattern) && contact.name.isNotBlank() && contact.name.length <= LABEL_MAX)

@@ -16,6 +16,7 @@ import io.github.oviron.eldershell.ConfigStore
 import io.github.oviron.eldershell.ElderConfig
 import io.github.oviron.eldershell.HomeActivity
 import io.github.oviron.eldershell.PolicyRefreshReceiver
+import io.github.oviron.eldershell.RemoteSupport
 import io.github.oviron.eldershell.cameraPackage
 import io.github.oviron.eldershell.dialerPackage
 import io.github.oviron.eldershell.tilePackage
@@ -81,10 +82,13 @@ class PolicyManager(private val context: Context) {
         val now = System.currentTimeMillis()
         val until = config.lockTask.screenCaptureUnlockUntilEpochMs
         val timedCaptureUnlock = until > now && config.version > prefs.getLong("captureBootVersion", -1)
-        val captureUnlocked = !config.lockTask.screenCaptureDisabled || timedCaptureUnlock
+        // A remote support session needs the screen for scrcpy; capture is blocked again when it ends.
+        val support = RemoteSupport(context)
+        val captureUnlocked = !config.lockTask.screenCaptureDisabled || timedCaptureUnlock || support.active(now)
         val deadlines = listOfNotNull(
             until.takeIf { timedCaptureUnlock },
-            prefs.getLong("maintenanceUntil", 0).takeIf { it > now }
+            prefs.getLong("maintenanceUntil", 0).takeIf { it > now },
+            support.until.takeIf { it > now }
         )
         scheduleRefresh(deadlines.minOrNull())
         val homeFilter = IntentFilter(Intent.ACTION_MAIN).apply {
@@ -136,10 +140,16 @@ class PolicyManager(private val context: Context) {
         }
     }
 
-    fun allowMaintenance() {
+    fun allowMaintenance(minutes: Int = 10) {
         check(isOwner)
-        prefs.edit().putLong("maintenanceUntil", System.currentTimeMillis() + 10 * 60_000).commit()
+        prefs.edit().putLong("maintenanceUntil", System.currentTimeMillis() + minutes.coerceIn(1, 60) * 60_000L).commit()
         apply()
+    }
+
+    /** Remote REBOOT command; the platform throws IllegalStateException during a call. */
+    fun reboot() {
+        check(isOwner)
+        dpm.reboot(admin)
     }
 
     fun lockScreen() {

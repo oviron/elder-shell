@@ -46,5 +46,11 @@ if [[ ":$listeners:" != *":$pkg/"*ElderNotificationListenerService":"* ]]; then
 else
   printf 'Elder notification listener enabled.\n'
 fi
+if "${adb[@]}" shell dumpsys package "$pkg" | grep -q 'android.permission.WRITE_SECURE_SETTINGS: granted=true'; then
+  printf 'WRITE_SECURE_SETTINGS granted (remote support sessions).\n'
+else
+  printf 'WRITE_SECURE_SETTINGS is not granted: remote support cannot enable wireless debugging.\n' >&2
+  status=1
+fi
 "${adb[@]}" shell cmd appops get "$pkg"
 exit "$status"

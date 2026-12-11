@@ -4,6 +4,8 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.ImageDecoder
 import androidx.compose.foundation.background
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -65,6 +67,8 @@ private val tileBackground = Color(0xF7FFFFFF)
 private val tileAccepted = Color(0xFFBBF7D0)
 /** Dead zone between tiles and from the screen edges (UX spec §1: ≥ 12 dp). */
 private val gap = 12.dp
+/** Icon 48 dp + label + padding: below this a tile stops being readable. */
+private val MIN_TILE_HEIGHT = 100.dp
 
 /** Grid entry: an app/built-in tile or the "Ещё" tile that opens the second level. */
 internal sealed interface GridEntry {
@@ -145,6 +149,32 @@ private fun Banners(status: HomeStatus) {
     if (status.fallback) banner("Безопасный режим: только звонки", Color(0xFF374151))
 }
 
+/**
+ * Note from the family (remote MESSAGE command): a screen of its own, like the call confirmation, so it is
+ * never squeezed by the tiles; stays until she taps ПОНЯТНО (reported as MESSAGE_READ).
+ */
+@Composable
+internal fun MessageScreen(message: FamilyMessage, settings: UiSettings, onRead: () -> Unit) {
+    // Light background: dark status bar icons while the note is shown (HOME itself uses light icons).
+    val view = androidx.compose.ui.platform.LocalView.current
+    androidx.compose.runtime.DisposableEffect(view) {
+        val window = (view.context as? android.app.Activity)?.window
+        val bars = window?.let { androidx.core.view.WindowCompat.getInsetsController(it, view) }
+        bars?.isAppearanceLightStatusBars = true
+        onDispose { bars?.isAppearanceLightStatusBars = false }
+    }
+    Box(Modifier.fillMaxSize().background(Color(0xFFFEF3C7))) {
+        Column(Modifier.fillMaxSize().systemBarsPadding().padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            Text(if (message.from.isBlank()) "Сообщение" else "Сообщение от: ${message.from}", color = Color(0xFF78350F),
+                fontSize = fixedSp(24f), lineHeight = fixedSp(29f), fontWeight = FontWeight.Bold)
+            Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.Center) {
+                Text(message.text, color = darkText, fontSize = fixedSp(34f), lineHeight = fixedSp(42f), fontWeight = FontWeight.Bold)
+            }
+            GuardedButton("ПОНЯТНО", Modifier.fillMaxWidth().height(110.dp), elderGreen, settings) { onRead() }
+        }
+    }
+}
+
 /** Favourite people as one row of big photo tiles (up to 4; 3 is the comfortable size). */
 @Composable
 private fun ContactsRow(contacts: List<Contact>, settings: UiSettings, onContact: (Contact) -> Unit) {
@@ -178,11 +208,12 @@ internal fun TileGrid(
     val columns = settings.columns
     val rows = entries.chunked(columns)
     BoxWithConstraints(modifier) {
-        // Rows share the free height (never taller than 150 dp), so a short list still gets big tiles.
+        // Rows share the free height (never taller than 150 dp), so a short list still gets big tiles. They are
+        // never squeezed below a usable tile either: with several banners at once the grid scrolls instead.
         val slots = maxOf(rows.size, MAX_GRID_ROWS)
-        val rowHeight = min((maxHeight - gap * (slots - 1)) / slots, 150.dp)
+        val rowHeight = min((maxHeight - gap * (slots - 1)) / slots, 150.dp).coerceAtLeast(MIN_TILE_HEIGHT)
         val icon = (rowHeight - 50.dp).coerceIn(48.dp, 76.dp)
-        Column(verticalArrangement = Arrangement.spacedBy(gap)) {
+        Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(gap)) {
             rows.forEach { row ->
                 Row(Modifier.fillMaxWidth().height(rowHeight), horizontalArrangement = Arrangement.spacedBy(gap)) {
                     row.forEach { entry ->

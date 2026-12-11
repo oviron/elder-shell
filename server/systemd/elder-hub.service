@@ -1,0 +1,13 @@
+[Unit]
+Description=elder-hub: signed config/commands relay and heartbeat sink for elder-shell
+After=network-online.target
+
+[Service]
+# ELDER_HUB_PREFIX, ELDER_HUB_TOKEN, ELDER_HUB_BIND (and optionally ELDER_HUB_DIR).
+EnvironmentFile=%h/.config/elder-hub/env
+ExecStart=/usr/bin/python3 %h/elder-hub/bin/elder_hub.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

@@ -152,7 +152,8 @@ internal class TelemetryQueue(context: Context) : SQLiteOpenHelper(
     private companion object {
         val eventTypes = setOf("BOOT_SELF_CHECK", "BATTERY_LOW", "RINGER_NOT_NORMAL",
             "UNKNOWN_CALL_BLOCKED", "WAIT_CALL_WINDOW_ACTIVATED", "WAIT_CALL_PASSED",
-            "SMS_CODE_ALERT_SHOWN", "CRASH_RECOVERY", "CONFIG_APPLIED", "CONFIG_REJECTED")
+            "SMS_CODE_ALERT_SHOWN", "CRASH_RECOVERY", "CONFIG_APPLIED", "CONFIG_REJECTED",
+            "COMMAND_DONE", "COMMAND_FAILED", "COMMANDS_REJECTED", "SUPPORT_STARTED", "SUPPORT_STOPPED", "MESSAGE_READ")
     }
 }
 
@@ -218,9 +219,15 @@ private class SilentPackageUpdater(private val context: Context) {
         require(manifest.manifestVersion >= prefs.getLong("manifestVersion", 0))
         require(manifest.packages.size <= 15 && manifest.packages.distinctBy { it.packageName }.size == manifest.packages.size)
         val allowed = PolicyManager(context).allowedPackages(config)
-        val requested = config.lockTask.allowedPackages.toSet() + context.packageName
+        // Adding a LAUNCH_APP tile plus a manifest entry is how an app is installed remotely.
+        val requested = config.lockTask.allowedPackages.toSet() + context.packageName +
+            config.allTiles.filter { it.type == TileType.LAUNCH_APP }.map { it.packageName } +
+            listOf(config.network.alwaysOnVpnPackage).filter(String::isNotEmpty)
         prefs.edit().putLong("manifestVersion", manifest.manifestVersion).commit()
-        manifest.packages.filter { it.packageName in allowed && it.packageName in requested }.forEach { update ->
+        // The VPN app is not a Lock Task package but may still be installed and updated.
+        manifest.packages.filter {
+            it.packageName in requested && (it.packageName in allowed || it.packageName == config.network.alwaysOnVpnPackage)
+        }.forEach { update ->
             if (update.minAndroidSdk > Build.VERSION.SDK_INT || update.versionCode <= installed(update.packageName) ||
                 !mayInstall() || pending(update)) return@forEach
             runCatching { install(update) }.onFailure { Log.w("ElderSync", "Package update failed verification or staging") }
@@ -341,8 +348,16 @@ private data class Heartbeat(
     val networkType: String,
     val configVersion: Long,
     val appVersions: Map<String, Long>,
-    val events: List<TelemetryEvent>
+    val events: List<TelemetryEvent>,
+    /** Remote support: wireless debugging address, only while a session is open. */
+    val supportUntilEpochMs: Long = 0,
+    val wirelessDebugging: Boolean = false,
+    val wifiIp: String = "",
+    val adbPort: Int = 0
 )
+
+/** Defaults included: `type` and zero/false support fields are part of the wire format (spec §3). */
+private val heartbeatJson = kotlinx.serialization.json.Json { encodeDefaults = true }
 
 private data class BatteryState(val percent: Int, val charging: Boolean)
 
@@ -357,8 +372,19 @@ private fun batteryState(context: Context): BatteryState {
 
 class SyncAndTelemetryService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val requests = Channel<Unit>(Channel.CONFLATED)
+    /** Wakes the loop: polls commands; a full sync additionally when [fullSyncRequested] is set. */
+    private val wake = Channel<Unit>(Channel.CONFLATED)
+    private val fullSyncRequested = java.util.concurrent.atomic.AtomicBoolean(true)
     private val prefs by lazy { getSharedPreferences("sync", MODE_PRIVATE) }
+    private val screenOn = object : BroadcastReceiver() {
+        // She picked up the phone: fetch commands now, the administrator may be waiting for a session.
+        override fun onReceive(context: Context, intent: Intent) { wake.trySend(Unit) }
+    }
+
+    private fun requestFullSync() {
+        fullSyncRequested.set(true)
+        wake.trySend(Unit)
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -370,27 +396,69 @@ class SyncAndTelemetryService : Service() {
         val notification = Notification.Builder(this, CHANNEL_ID).setContentTitle("Настройки устройства")
             .setSmallIcon(android.R.drawable.stat_notify_sync).setOngoing(true).build()
         startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        registerReceiver(screenOn, IntentFilter(Intent.ACTION_SCREEN_ON), RECEIVER_NOT_EXPORTED)
+        val executor = CommandExecutor(this, ::requestFullSync)
         scope.launch {
+            var lastFullSync = 0L
             while (isActive) {
                 if (!PolicyManager(this@SyncAndTelemetryService).isOwner) {
                     stopSelf()
                     break
                 }
-                val config = synchronize()
-                val minutes = config.telemetry.heartbeatIntervalMinutes.coerceAtMost(15)
-                withTimeoutOrNull(minutes * 60_000L) { requests.receive() }
+                val support = RemoteSupport(this@SyncAndTelemetryService)
+                val supporting = support.reconcile()
+                var config = ConfigStore(this@SyncAndTelemetryService).current()
+                val interval = config.telemetry.heartbeatIntervalMinutes.coerceAtMost(15) * 60_000L
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (fullSyncRequested.getAndSet(false) || now - lastFullSync >= interval) {
+                    config = synchronize()
+                    lastFullSync = now
+                }
+                pollCommands(config, executor)
+                runCatching { sendHeartbeat(config, support) }.onFailure { Log.w("ElderSync", "Heartbeat unavailable") }
+                val pause = when {
+                    supporting || support.active() -> SUPPORT_POLL_MS
+                    getSystemService(android.os.PowerManager::class.java).isInteractive -> INTERACTIVE_POLL_MS
+                    else -> interval
+                }
+                withTimeoutOrNull(pause) { wake.receive() }
             }
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.getBooleanExtra("manual", false) == true) requests.trySend(Unit)
+        if (intent?.getBooleanExtra("manual", false) == true) requestFullSync()
         return START_STICKY
     }
 
     override fun onDestroy() {
+        runCatching { unregisterReceiver(screenOn) }
         scope.cancel()
         super.onDestroy()
+    }
+
+    private fun pollCommands(config: ElderConfig, executor: CommandExecutor) {
+        val url = config.telemetry.commandsUrl
+        if (url.isBlank() || BuildConfig.CONFIG_PUBLIC_KEY.isBlank()) return
+        val response = try {
+            readPayload(url, 64 * 1024, signatureRequired = true)
+        } catch (error: Exception) {
+            if (error is CancellationException) throw error
+            return // Offline or server unavailable: retried on the next tick.
+        }
+        val commands = try {
+            commandsToRun(response.body, response.signature, BuildConfig.CONFIG_PUBLIC_KEY, executor.lastSeq,
+                System.currentTimeMillis())
+        } catch (error: Exception) {
+            // A forged or broken file is reported once per distinct payload, not on every poll.
+            val digest = MessageDigest.getInstance("SHA-256").digest(response.body).hex()
+            if (prefs.getString("rejectedCommands", null) != digest) {
+                prefs.edit().putString("rejectedCommands", digest).apply()
+                TelemetryQueue(this).add("COMMANDS_REJECTED", mapOf("reason" to error.javaClass.simpleName))
+            }
+            return
+        }
+        executor.run(commands)
     }
 
     private fun synchronize(): ElderConfig {
@@ -428,12 +496,11 @@ class SyncAndTelemetryService : Service() {
                 }
             }
         }
-        runCatching { sendHeartbeat(config) }.onFailure { Log.w("ElderSync", "Heartbeat unavailable") }
         runCatching { SilentPackageUpdater(this).sync(config) }.onFailure { Log.w("ElderSync", "Update synchronization unavailable") }
         return config
     }
 
-    private fun sendHeartbeat(config: ElderConfig) {
+    private fun sendHeartbeat(config: ElderConfig, support: RemoteSupport) {
         val battery = batteryState(this)
         val audio = getSystemService(AudioManager::class.java)
         val notifications = getSystemService(NotificationManager::class.java)
@@ -457,7 +524,14 @@ class SyncAndTelemetryService : Service() {
         val endpoint = config.telemetry.endpointUrl
         if (endpoint.isBlank()) return
         val now = System.currentTimeMillis()
-        if (now - prefs.getLong("lastHeartbeat", 0) in 0 until config.telemetry.heartbeatIntervalMinutes * 60_000L) return
+        val supporting = support.active(now)
+        val wireless = supporting && support.wirelessDebuggingOn()
+        val wifiIp = if (supporting) support.wifiAddress() else ""
+        val adbPort = if (wireless) support.adbPort(wifiIp) else 0
+        // A change of the support state or address is sent at once: the administrator is waiting for it.
+        val supportState = "$supporting:$wireless:$wifiIp:$adbPort"
+        val due = now - prefs.getLong("lastHeartbeat", 0) !in 0 until config.telemetry.heartbeatIntervalMinutes * 60_000L
+        if (!due && prefs.getString("supportState", "") == supportState) return
         val queue = TelemetryQueue(this)
         try {
             val pending = queue.batch()
@@ -488,10 +562,12 @@ class SyncAndTelemetryService : Service() {
                 nlsConnected = notifications.isNotificationListenerAccessGranted(
                     ComponentName(this, ElderNotificationListenerService::class.java)) && NlsState.isConnected(this),
                 callScreeningHeld = roles.isRoleHeld(RoleManager.ROLE_CALL_SCREENING), networkType = network,
-                configVersion = config.version, appVersions = versions, events = pending.map { it.second })
-            post(endpoint, config.telemetry.authToken, configJson.encodeToString(packet))
+                configVersion = config.version, appVersions = versions, events = pending.map { it.second },
+                supportUntilEpochMs = if (supporting) support.until else 0, wirelessDebugging = wireless,
+                wifiIp = wifiIp, adbPort = adbPort)
+            post(endpoint, config.telemetry.authToken, heartbeatJson.encodeToString(packet))
             pending.lastOrNull()?.let { queue.acknowledge(it.first) }
-            prefs.edit().putLong("lastHeartbeat", now).apply()
+            prefs.edit().putLong("lastHeartbeat", now).putString("supportState", supportState).apply()
         } finally {
             queue.close()
         }
@@ -521,6 +597,8 @@ class SyncAndTelemetryService : Service() {
 
     companion object {
         private const val CHANNEL_ID = "elder_sync"
+        private const val SUPPORT_POLL_MS = 10_000L
+        private const val INTERACTIVE_POLL_MS = 60_000L
 
         /**
          * Single entry point to the sync path, which always runs in :svc. Starting a foreground service

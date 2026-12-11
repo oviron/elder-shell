@@ -67,6 +67,26 @@ class DeviceStateTest {
     }
 
     @Test
+    fun supportSessionRestoresDebuggingStateWhenItEnds() {
+        val resolver = context.contentResolver
+        android.provider.Settings.Global.putInt(resolver, android.provider.Settings.Global.DEVELOPMENT_SETTINGS_ENABLED, 0)
+        android.provider.Settings.Global.putInt(resolver, android.provider.Settings.Global.ADB_ENABLED, 1)
+        val support = RemoteSupport(context)
+        val now = System.currentTimeMillis()
+        assertTrue(support.start(30, now))
+        assertTrue(support.active(now))
+        assertEquals(1, android.provider.Settings.Global.getInt(resolver, RemoteSupport.ADB_WIFI_ENABLED, 0))
+        assertEquals(1, android.provider.Settings.Global.getInt(resolver, android.provider.Settings.Global.DEVELOPMENT_SETTINGS_ENABLED, 0))
+        // Extending a running session keeps the state saved before the first start.
+        assertTrue(support.start(60, now))
+        // Expiry (e.g. found after a reboot) ends the session and restores the previous values.
+        assertFalse(support.reconcile(now + 61 * 60_000L))
+        assertEquals(0, android.provider.Settings.Global.getInt(resolver, RemoteSupport.ADB_WIFI_ENABLED, 1))
+        assertEquals(0, android.provider.Settings.Global.getInt(resolver, android.provider.Settings.Global.DEVELOPMENT_SETTINGS_ENABLED, 1))
+        assertEquals(1, android.provider.Settings.Global.getInt(resolver, android.provider.Settings.Global.ADB_ENABLED, 0))
+    }
+
+    @Test
     fun crashGuardLeavesFallbackAfterStableRun() {
         val guard = CrashGuard(context)
         repeat(4) { guard.record() }
