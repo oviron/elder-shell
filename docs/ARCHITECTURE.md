@@ -44,7 +44,7 @@
 - Разрешённые мессенджеры из конфига (например, `org.telegram.messenger`, `com.whatsapp`, `ru.oneme.app`)
 - Системные диалоги и медиа: `com.google.android.permissioncontroller`, `com.google.android.providers.media.module`, `com.android.intentresolver`, `com.google.android.documentsui`
 - Камера (например, `com.oneplus.camera` или системный обработчик `IMAGE_CAPTURE`)
-- Целевые прикладные приложения из списка 10–15 плиток (карты, радио и т.д.)
+- Целевые прикладные приложения из плиток `apps` / `moreApps` конфига (мессенджеры, карты, банки и т.д.)
 
 **Строго НЕ включать в белый список:** `com.android.settings`, `com.google.android.gms`, `com.android.vending` (Play Store — он не скрыт, чтобы обновлять `WebView`, но недоступен из Lock Task), браузеры (фишинговые ссылки из SMS и чатов просто не откроются), системный лаунчер.
 

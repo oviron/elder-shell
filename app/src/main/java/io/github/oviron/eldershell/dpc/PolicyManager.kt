@@ -11,14 +11,14 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.UserManager
-import android.provider.MediaStore
-import android.telecom.TelecomManager
 import android.util.Log
 import io.github.oviron.eldershell.ConfigStore
 import io.github.oviron.eldershell.ElderConfig
 import io.github.oviron.eldershell.HomeActivity
 import io.github.oviron.eldershell.PolicyRefreshReceiver
-import io.github.oviron.eldershell.TileType
+import io.github.oviron.eldershell.cameraPackage
+import io.github.oviron.eldershell.dialerPackage
+import io.github.oviron.eldershell.tilePackage
 
 /**
  * DISALLOW_INSTALL_APPS is intentionally absent: it also blocks Device Owner PackageInstaller sessions
@@ -39,7 +39,8 @@ internal val retiredRestrictions = listOf(UserManager.DISALLOW_INSTALL_APPS)
 
 internal val grantedPermissions = listOf(
     Manifest.permission.CALL_PHONE, Manifest.permission.READ_CONTACTS, Manifest.permission.READ_PHONE_STATE,
-    Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.POST_NOTIFICATIONS
+    Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.POST_NOTIFICATIONS,
+    Manifest.permission.CAMERA
 )
 
 /** Packages that must never be lock-task allowed, regardless of configuration. */
@@ -67,12 +68,10 @@ class PolicyManager(private val context: Context) {
             .addCategory(Intent.CATEGORY_BROWSABLE)
         val disallowed = (pm.queryIntentActivities(home, 0) + pm.queryIntentActivities(browsers, 0))
             .map { it.activityInfo.packageName }.toSet() + forbiddenLockTaskPackages
-        // With several cameras this resolves to ResolverActivity in package "android"; that is filtered out.
-        val camera = Intent(MediaStore.ACTION_IMAGE_CAPTURE).resolveActivity(pm)?.packageName
-        val dialer = context.getSystemService(TelecomManager::class.java)?.defaultDialerPackage
-        val requested = config.lockTask.allowedPackages + config.tiles
-            .filter { it.type == TileType.LAUNCH_APP }.map { it.packageName }
-        val candidates = basePackages + requested + listOfNotNull(dialer, camera)
+        // The dialer and camera stay allowed even without a tile: in-call UI and photo pickers need them.
+        val system = listOfNotNull(dialerPackage(context), cameraPackage(context))
+        val requested = config.lockTask.allowedPackages + config.allTiles.mapNotNull { tilePackage(context, it) }
+        val candidates = basePackages + requested + system
         return candidates.filterTo(mutableSetOf(context.packageName)) { it !in disallowed }
     }
 
@@ -102,6 +101,16 @@ class PolicyManager(private val context: Context) {
         attempt("Status bar") { dpm.setStatusBarDisabled(admin, !maintenance) }
         attempt("Keyguard") { dpm.setKeyguardDisabled(admin, true) }
         attempt("Screen capture") { dpm.setScreenCaptureDisabled(admin, !captureUnlocked) }
+        if (config.network.alwaysOnVpnPackage.isNotEmpty()) attempt("Always-on VPN") {
+            val vpn = config.network.alwaysOnVpnPackage
+            if (dpm.getAlwaysOnVpnPackage(admin) != vpn) {
+                try {
+                    dpm.setAlwaysOnVpnPackage(admin, vpn, false)
+                } catch (_: android.content.pm.PackageManager.NameNotFoundException) {
+                    Log.w("ElderPolicy", "Always-on VPN app is not installed yet")
+                }
+            }
+        }
         attempt("Keyboard") { dpm.setPermittedInputMethods(admin, listOf("com.google.android.inputmethod.latin")) }
         attempt("Reset protection") {
             val frp = config.frpAccounts.takeIf { it.isNotEmpty() }?.let {
@@ -149,6 +158,13 @@ class PolicyManager(private val context: Context) {
         attempt("Status bar reset") { dpm.setStatusBarDisabled(admin, false) }
         attempt("Keyguard reset") { dpm.setKeyguardDisabled(admin, false) }
         attempt("Screen capture reset") { dpm.setScreenCaptureDisabled(admin, false) }
+        attempt("Always-on VPN reset") {
+            try {
+                dpm.setAlwaysOnVpnPackage(admin, null, false)
+            } catch (_: android.content.pm.PackageManager.NameNotFoundException) {
+                // Unreachable for null, declared by the API.
+            }
+        }
         attempt("Keyboard reset") { dpm.setPermittedInputMethods(admin, null) }
         attempt("Reset protection reset") {
             dpm.setFactoryResetProtectionPolicy(admin, null)

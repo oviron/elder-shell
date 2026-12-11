@@ -1,0 +1,28 @@
+{
+  "version": 0,
+  "ui": {"columns": 2},
+  "contacts": [
+    {"id":"son","name":"Сын","phone":"+70000000001","colorHex":"#1D4ED8"},
+    {"id":"daughter","name":"Дочь","phone":"+70000000002","colorHex":"#BE185D"},
+    {"id":"granddaughter","name":"Внучка","phone":"+70000000003","colorHex":"#7C3AED"}
+  ],
+  "apps": [
+    {"id":"dial","type":"DIALER","label":"Телефон","colorHex":"#16A34A"},
+    {"id":"whatsapp","type":"LAUNCH_APP","label":"WhatsApp","packageName":"com.whatsapp","colorHex":"#15803D"},
+    {"id":"telegram","type":"LAUNCH_APP","label":"Telegram","packageName":"org.telegram.messenger","colorHex":"#0369A1"},
+    {"id":"photos","type":"BUILT_IN_PHOTOS","label":"Фото","colorHex":"#1D4ED8"},
+    {"id":"camera","type":"CAMERA","label":"Камера","colorHex":"#4B5563"},
+    {"id":"magnifier","type":"BUILT_IN_MAGNIFIER","label":"Лупа","colorHex":"#111827"},
+    {"id":"youtube","type":"LAUNCH_APP","label":"YouTube","packageName":"com.google.android.youtube","colorHex":"#DC2626"}
+  ],
+  "moreApps": [
+    {"id":"maps","type":"LAUNCH_APP","label":"Карты","packageName":"ru.yandex.yandexmaps","colorHex":"#DC2626"},
+    {"id":"weather","type":"LAUNCH_APP","label":"Погода","packageName":"ru.yandex.weatherplugin","colorHex":"#2563EB"},
+    {"id":"sber","type":"LAUNCH_APP","label":"Сбер","packageName":"ru.sberbankmobile","colorHex":"#15803D"},
+    {"id":"tbank","type":"LAUNCH_APP","label":"Т-Банк","packageName":"com.idamob.tinkoff.android","colorHex":"#A16207"},
+    {"id":"gosuslugi","type":"LAUNCH_APP","label":"Госуслуги","packageName":"ru.rostel","colorHex":"#1D4ED8"},
+    {"id":"calculator","type":"CALCULATOR","label":"Калькулятор","colorHex":"#374151"},
+    {"id":"wait","type":"WAIT_FOR_CALL_TOGGLE","label":"Жду звонка","colorHex":"#C2410C"},
+    {"id":"emergency","type":"EMERGENCY_DIAL","label":"SOS 112","colorHex":"#B91C1C"}
+  ]
+}

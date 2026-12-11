@@ -35,9 +35,12 @@ except ImportError:  # pragma: no cover - depends on the environment
 
 # Mirrors validateConfig() / verifyPin() in app/src/main/java/io/github/oviron/eldershell/Configuration.kt.
 TILE_TYPES = {
-    "CALL_PHONE", "WHATSAPP_CALL", "WHATSAPP_CHAT", "TELEGRAM_CALL", "TELEGRAM_CHAT",
-    "LAUNCH_APP", "BUILT_IN_PHOTOS", "EMERGENCY_DIAL", "WAIT_FOR_CALL_TOGGLE",
+    "LAUNCH_APP", "DIALER", "CAMERA", "CALCULATOR",
+    "BUILT_IN_PHOTOS", "BUILT_IN_MAGNIFIER", "EMERGENCY_DIAL", "WAIT_FOR_CALL_TOGGLE",
 }
+PHONE = re.compile(r"\+[1-9][0-9]{6,14}")
+LABEL_MAX = 24
+MAX_GRID_ROWS = 4
 TILE_ID = re.compile(r"[a-zA-Z0-9_-]{1,48}")
 PIN_ITERATIONS_MIN = 100_000
 PIN_ITERATIONS_MAX = 1_000_000
@@ -85,25 +88,52 @@ def validate_config(raw: bytes) -> dict:
     version = config.get("version")
     if not isinstance(version, int) or isinstance(version, bool) or version < 0:
         raise ToolError("'version' must be a non-negative integer")
-    tiles = config.get("tiles")
-    if not isinstance(tiles, list) or not 6 <= len(tiles) <= 15:
-        raise ToolError("'tiles' must be a list of 6 to 15 tiles")
+    columns = config.get("ui", {}).get("columns", 2)
+    if columns not in (2, 3):
+        raise ToolError("'ui.columns' must be 2 or 3")
     ids = set()
-    for index, tile in enumerate(tiles):
-        if not isinstance(tile, dict):
-            raise ToolError(f"tile #{index} must be an object")
-        tile_id, tile_type, label = tile.get("id"), tile.get("type"), tile.get("label")
-        if not isinstance(tile_id, str) or not TILE_ID.fullmatch(tile_id):
-            raise ToolError(f"tile #{index}: invalid 'id'")
-        if tile_id in ids:
-            raise ToolError(f"tile #{index}: duplicate id {tile_id!r}")
-        ids.add(tile_id)
-        if tile_type not in TILE_TYPES:
-            raise ToolError(f"tile {tile_id!r}: unknown type {tile_type!r}")
-        if not isinstance(label, str) or not label.strip() or len(label) > 60:
-            raise ToolError(f"tile {tile_id!r}: 'label' must be 1-60 characters")
-    if not any(tile["type"] in ("CALL_PHONE", "EMERGENCY_DIAL") for tile in tiles):
-        raise ToolError("at least one CALL_PHONE or EMERGENCY_DIAL tile is required")
+
+    def check_id(kind: str, index: int, item) -> str:
+        if not isinstance(item, dict):
+            raise ToolError(f"{kind} #{index} must be an object")
+        item_id = item.get("id")
+        if not isinstance(item_id, str) or not TILE_ID.fullmatch(item_id):
+            raise ToolError(f"{kind} #{index}: invalid 'id'")
+        if item_id in ids:
+            raise ToolError(f"{kind} #{index}: duplicate id {item_id!r}")
+        ids.add(item_id)
+        return item_id
+
+    def check_text(kind: str, item_id: str, value) -> None:
+        if not isinstance(value, str) or not value.strip() or len(value) > LABEL_MAX:
+            raise ToolError(f"{kind} {item_id!r}: text must be 1-{LABEL_MAX} characters")
+
+    contacts = config.get("contacts", [])
+    if not isinstance(contacts, list) or len(contacts) > 4:
+        raise ToolError("'contacts' must be a list of at most 4 contacts")
+    for index, contact in enumerate(contacts):
+        contact_id = check_id("contact", index, contact)
+        check_text("contact", contact_id, contact.get("name"))
+        if not isinstance(contact.get("phone"), str) or not PHONE.fullmatch(contact["phone"]):
+            raise ToolError(f"contact {contact_id!r}: 'phone' must be in +E.164 form")
+
+    sections = {}
+    for name in ("apps", "moreApps"):
+        tiles = config.get(name, [])
+        if not isinstance(tiles, list):
+            raise ToolError(f"'{name}' must be a list")
+        for index, tile in enumerate(tiles):
+            tile_id = check_id(name, index, tile)
+            if tile.get("type") not in TILE_TYPES:
+                raise ToolError(f"tile {tile_id!r}: unknown type {tile.get('type')!r}")
+            check_text("tile", tile_id, tile.get("label"))
+        sections[name] = tiles
+    slots = columns * MAX_GRID_ROWS
+    if len(sections["apps"]) + (1 if sections["moreApps"] else 0) > slots or len(sections["moreApps"]) > slots:
+        raise ToolError(f"'apps' (plus the 'Ещё' folder) and 'moreApps' must fit {slots} grid slots")
+    all_tiles = sections["apps"] + sections["moreApps"]
+    if not contacts and not any(tile["type"] in ("DIALER", "EMERGENCY_DIAL") for tile in all_tiles):
+        raise ToolError("a contact, a DIALER or an EMERGENCY_DIAL tile is required")
     pin_hash = config.get("adminPinHash", "")
     if pin_hash and not pin_hash.startswith("pbkdf2-sha256$"):
         raise ToolError("'adminPinHash' must be produced by the hash-pin command")

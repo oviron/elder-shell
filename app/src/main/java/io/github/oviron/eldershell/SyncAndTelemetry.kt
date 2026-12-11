@@ -411,7 +411,7 @@ class SyncAndTelemetryService : Service() {
                 TelemetryQueue(this).add("CONFIG_REJECTED", mapOf("reason" to error.javaClass.simpleName))
             }
         }
-        config.tiles.filter { it.photoUrl.isNotEmpty() }.forEach { tile ->
+        config.contacts.filter { it.photoUrl.isNotEmpty() }.forEach { tile ->
             runCatching {
                 val dir = createDeviceProtectedStorageContext().filesDir.resolve("photos").apply { mkdirs() }
                 val target = dir.resolve(tile.photoSha256.lowercase())

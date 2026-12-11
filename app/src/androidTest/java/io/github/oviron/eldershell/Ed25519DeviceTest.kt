@@ -44,7 +44,7 @@ class Ed25519DeviceTest {
     private fun configPayload(version: Long): ByteArray = configJson.encodeToString(
         ElderConfig(
             version = version,
-            tiles = listOf(Tile("emergency", TileType.EMERGENCY_DIAL, "Экстренный вызов")) +
+            apps = listOf(Tile("emergency", TileType.EMERGENCY_DIAL, "Экстренный вызов")) +
                 (1..5).map { Tile("photo$it", TileType.BUILT_IN_PHOTOS, "Фото $it") }
         )
     ).toByteArray()

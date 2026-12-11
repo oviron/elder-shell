@@ -106,9 +106,14 @@ internal class WaitCallWindow(private val context: Context) {
     private val prefs = context.createDeviceProtectedStorageContext()
         .getSharedPreferences("wait_call", Context.MODE_PRIVATE)
 
-    fun active(settings: AntiFraudSettings, now: Long = System.currentTimeMillis()): Boolean =
-        prefs.getLong("until", 0) > now ||
-            settings.remoteWaitCallUntilEpochMs - now in 1..60 * 60_000L
+    fun active(settings: AntiFraudSettings, now: Long = System.currentTimeMillis()): Boolean = endsAt(settings, now) != null
+
+    /** End of the open window (local button or remote command), for the countdown on HOME. */
+    fun endsAt(settings: AntiFraudSettings, now: Long = System.currentTimeMillis()): Long? {
+        val local = prefs.getLong("until", 0)
+        val remote = settings.remoteWaitCallUntilEpochMs.takeIf { it - now in 1..60 * 60_000L } ?: 0
+        return maxOf(local, remote).takeIf { it > now }
+    }
 
     fun activate(settings: AntiFraudSettings): Boolean = synchronized(WaitCallWindow::class.java) {
         if (active(settings)) return false
@@ -159,7 +164,8 @@ class ElderCallScreeningService : CallScreeningService() {
         handler.postDelayed(fallback, 4000)
         background {
             val (decision, reason) = runCatching {
-                val settings = ConfigStore(this).current().antiFraud
+                val config = ConfigStore(this).current()
+                val settings = config.antiFraud
                 if (!settings.callScreeningEnabled || !PolicyManager(this).isOwner) {
                     return@runCatching ScreeningDecision.ALLOW to "disabled"
                 }
@@ -168,7 +174,8 @@ class ElderCallScreeningService : CallScreeningService() {
                     ?.takeIf { handle.scheme == PhoneAccount.SCHEME_TEL && details.handlePresentation == TelecomManager.PRESENTATION_ALLOWED }
                     ?.let(::parseNumber)
                 val trusted = number != null &&
-                    (number.number in settings.trustedNumbers || knownContact(number.number))
+                    (number.number in settings.trustedNumbers || config.contacts.any { it.phone == number.number } ||
+                        knownContact(number.number))
                 CallScreeningPolicy.decide(number, trusted, WaitCallWindow(this).active(settings)) to
                     CallScreeningPolicy.reason(number)
             }.getOrDefault(ScreeningDecision.ALLOW to "error")

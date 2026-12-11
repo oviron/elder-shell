@@ -6,7 +6,7 @@
 При каждой загрузке проверяется:
 1. Подпись Ed25519 (`X-Signature` над точными байтами тела ответа) публичным ключом, зашитым в APK (`BuildConfig.CONFIG_PUBLIC_KEY`, Base64 DER SubjectPublicKeyInfo). Проверка выполняется чистой Java-реализацией BouncyCastle (`Ed25519Signer`), не зависящей от JCA-провайдера Conscrypt на конкретной прошивке; на устройстве покрыта `androidTest/Ed25519DeviceTest`. Ключи, подпись и валидация схемы: `scripts/sign-config.py generate-key | sign`.
 2. Монотонный `version` (`newVersion >= currentVersion`, защита от downgrade-атаки).
-3. Валидность схемы (минимум 1 рабочая плитка звонка).
+3. Валидность схемы: есть способ позвонить (контакт, плитка `DIALER` или `EMERGENCY_DIAL`), главный экран помещается без прокрутки (плитки + «Ещё» ≤ `columns × 4`, «Ещё» ≤ `columns × 4`, контактов ≤ 4), подписи ≤ 24 символов, id уникальны.
 
 При любой ошибке проверки остаётся **last-known-good** локальная копия (при первом запуске используется встроенный дефолтный конфиг из `assets/default_config.json`).
 
@@ -15,7 +15,7 @@
 {
   "version": 12,
   "updatedAt": "2026-12-09T12:00:00Z",
-  "adminPinHash": "argon2id-or-pbkdf2-sha256-hash",
+  "adminPinHash": "pbkdf2-sha256$200000$<base64 salt>$<base64 hash>",
   "telemetry": {
     "endpointUrl": "https://example.invalid/api/v1/telemetry",
     "configUrl": "https://example.invalid/api/v1/config.json",
@@ -48,6 +48,9 @@
     "trustedNumbers": ["+79990001122"],
     "smsCodeAlertEnabled": true
   },
+  "network": {
+    "alwaysOnVpnPackage": ""
+  },
   "ui": {
     "columns": 2,
     "requireCallConfirmation": true,
@@ -56,44 +59,27 @@
     "tremorMoveSlopDp": 48,
     "clickCooldownMs": 1500
   },
-  "tiles": [
+  "contacts": [
     {
-      "id": "call-family-1",
-      "type": "CALL_PHONE",
-      "label": "Позвонить Сыну",
+      "id": "son",
+      "name": "Сын",
       "phone": "+79990001122",
       "photoUrl": "https://example.invalid/photos/son.jpg",
       "photoSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-      "colorHex": "#1B5E20"
-    },
-    {
-      "id": "tg-family-1",
-      "type": "TELEGRAM_CHAT",
-      "label": "Написать в Telegram",
-      "telegramUsername": "example_user",
-      "phone": "+79990001122",
-      "preferDirectCall": true,
-      "colorHex": "#0D47A1"
-    },
-    {
-      "id": "photo-viewer",
-      "type": "BUILT_IN_PHOTOS",
-      "label": "Фотографии",
-      "colorHex": "#4A148C"
-    },
-    {
-      "id": "camera",
-      "type": "LAUNCH_APP",
-      "packageName": "com.oneplus.camera",
-      "label": "Камера",
-      "colorHex": "#BF360C"
-    },
-    {
-      "id": "wait-call",
-      "type": "WAIT_FOR_CALL_TOGGLE",
-      "label": "Жду звонка (врач/курьер)",
-      "colorHex": "#E65100"
+      "colorHex": "#1D4ED8"
     }
+  ],
+  "apps": [
+    {"id": "dial", "type": "DIALER", "label": "Телефон", "colorHex": "#16A34A"},
+    {"id": "whatsapp", "type": "LAUNCH_APP", "label": "WhatsApp", "packageName": "com.whatsapp", "colorHex": "#15803D"},
+    {"id": "photos", "type": "BUILT_IN_PHOTOS", "label": "Фото", "colorHex": "#1D4ED8"},
+    {"id": "camera", "type": "CAMERA", "label": "Камера", "colorHex": "#4B5563"},
+    {"id": "magnifier", "type": "BUILT_IN_MAGNIFIER", "label": "Лупа", "colorHex": "#111827"}
+  ],
+  "moreApps": [
+    {"id": "calculator", "type": "CALCULATOR", "label": "Калькулятор", "colorHex": "#374151"},
+    {"id": "wait-call", "type": "WAIT_FOR_CALL_TOGGLE", "label": "Жду звонка", "colorHex": "#C2410C"},
+    {"id": "emergency", "type": "EMERGENCY_DIAL", "label": "SOS 112", "colorHex": "#B91C1C"}
   ]
 }
 ```
@@ -103,14 +89,20 @@
 - Пустой `adminPinHash` закрывает админ-меню. Исключение — только сборка `pilotDebug`: в ней `BuildConfig.PILOT_ADMIN_PIN_HASH` содержит тестовый PIN `2468` для эмулятора; во всех остальных вариантах, включая `production`, это поле пустое.
 - Блокировка перебора (`AdminPinGate`, хранится в device-protected `SharedPreferences`, переживает закрытие диалога и перезапуск процесса): 3–4 ошибки → 30 с, 5–6 → 5 мин, 7+ → 15 мин; успешный вход сбрасывает счётчик.
 
+### Главный экран: `contacts`, `apps`, `moreApps`
+- `contacts` — до 4 избранных людей в ряду сверху. Тап → экран подтверждения с одной кнопкой «ПОЗВОНИТЬ» (сотовый звонок через `ACTION_CALL`). Номера контактов автоматически считаются доверенными для `CallScreeningService`. Звонки мессенджеров в карточку не встраиваются.
+- `apps` — крупные плитки главного экрана (`ui.columns` = 2 или 3 колонки, до 4 рядов, включая плитку «Ещё»).
+- `moreApps` — плитки за «Ещё» (тот же размер, до `columns × 4`). Плитка «Ещё» появляется сама, если список не пуст.
+- `network.alwaysOnVpnPackage` — пакет VPN-приложения, которое Device Owner закрепляет как always-on (без lockdown: упавший VPN не отрезает сотовые данные). Пусто — VPN не трогается.
+
 ### Поддерживаемые типы плиток (`TileType`)
-- `CALL_PHONE` — звонок на номер через экран подтверждения + `ACTION_CALL`.
-- `WHATSAPP_CALL` / `WHATSAPP_CHAT` — звонок через `ContactsContract.Data` (с фоллбэком на `https://wa.me/<digits>`) или сразу чат.
-- `TELEGRAM_CALL` / `TELEGRAM_CHAT` — звонок через `ContactsContract.Data` или чат (`tg://resolve` / `tg://openmessage`).
-- `LAUNCH_APP` — запуск разрешённого пакета из белого списка (`getLaunchIntentForPackage`).
+- `LAUNCH_APP` — разрешённое приложение по `packageName` (`getLaunchIntentForPackage`); пакет автоматически попадает в `lockTaskPackages`.
+- `DIALER` / `CAMERA` / `CALCULATOR` — системные звонилка, камера и калькулятор, пакет определяется на устройстве (`TelecomManager.defaultDialerPackage`, `IMAGE_CAPTURE`, `CATEGORY_APP_CALCULATOR`), поэтому один конфиг подходит OxygenOS, Pixel и эмулятору.
 - `BUILT_IN_PHOTOS` — встроенный Read-Only просмотрщик фото (`MediaStore`).
-- `EMERGENCY_DIAL` — системный экран экстренного вызова (`ACTION_DIAL` с `tel:112` / `EmergencyDialer`).
+- `BUILT_IN_MAGNIFIER` — встроенная лупа (камера, увеличение, свет, стоп-кадр).
+- `EMERGENCY_DIAL` — системный экран экстренного вызова (`ACTION_DIAL` с `tel:112`).
 - `WAIT_FOR_CALL_TOGGLE` — активация окна ожидания незнакомого звонка (60 мин, ≤3/сутки).
+- `colorHex` — фон встроенного глифа или буквенной заглушки, пока приложение не установлено.
 
 ---
 

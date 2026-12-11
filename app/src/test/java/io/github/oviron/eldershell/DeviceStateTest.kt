@@ -57,7 +57,7 @@ class DeviceStateTest {
             "com.whatsapp")
         val config = base.copy(
             lockTask = base.lockTask.copy(allowedPackages = requested),
-            tiles = base.tiles + Tile("framework", TileType.LAUNCH_APP, "Framework", packageName = "android")
+            moreApps = base.moreApps + Tile("framework", TileType.LAUNCH_APP, "Framework", packageName = "android")
         )
         val allowed = PolicyManager(context).allowedPackages(config)
         forbiddenLockTaskPackages.forEach { assertFalse("$it must not be lock-task allowed", it in allowed) }
@@ -86,7 +86,7 @@ class DeviceStateTest {
         val store = ConfigStore(context, Base64.getEncoder().encodeToString(pair.public.encoded))
         fun signed(version: Long, label: String = "Emergency"): Pair<ByteArray, String> {
             val config = ElderConfig(version = version,
-                tiles = listOf(Tile("emergency", TileType.EMERGENCY_DIAL, label)) +
+                apps = listOf(Tile("emergency", TileType.EMERGENCY_DIAL, label)) +
                     (1..5).map { Tile("photo$it", TileType.BUILT_IN_PHOTOS, "Photo $it") })
             val payload = configJson.encodeToString(config).toByteArray()
             val signature = Signature.getInstance("Ed25519").run {
@@ -148,10 +148,12 @@ class DeviceStateTest {
     }
 
     @Test
-    fun installedDefaultConfigContainsEmergencyTile() {
+    fun installedDefaultConfigHasCallingPathAndMagnifier() {
         val config = ConfigStore(context).current()
         assertEquals(0L, config.version)
-        assertTrue(config.tiles.any { it.type == TileType.EMERGENCY_DIAL })
+        assertTrue(config.allTiles.any { it.type == TileType.EMERGENCY_DIAL })
+        assertTrue(config.apps.any { it.type == TileType.DIALER })
+        assertTrue(config.allTiles.any { it.type == TileType.BUILT_IN_MAGNIFIER })
         // The shipped default never carries an admin PIN; only the pilotDebug BuildConfig may.
         assertEquals("", config.adminPinHash)
     }

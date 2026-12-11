@@ -31,14 +31,51 @@ class LogicTest {
     }
 
     @Test
-    fun configRequiresUsableCallingTileAndSafeTouchDefaults() {
+    fun configRequiresUsableCallingPathAndSafeTouchDefaults() {
         val config = exampleConfig(1)
-        assertThrows(IllegalArgumentException::class.java) {
-            validateConfig(config.copy(tiles = config.tiles.map { it.copy(type = TileType.BUILT_IN_PHOTOS) }))
-        }
+        assertEquals(config, validateConfig(config))
+        // Without contacts there must be a dialer or 112 somewhere.
+        val noContacts = config.copy(contacts = emptyList(), moreApps = emptyList())
+        assertThrows(IllegalArgumentException::class.java) { validateConfig(noContacts) }
+        validateConfig(noContacts.copy(moreApps = listOf(Tile("dial", TileType.DIALER, "Телефон"))))
         assertThrows(IllegalArgumentException::class.java) {
             validateConfig(config.copy(ui = config.ui.copy(clickCooldownMs = 0)))
         }
+    }
+
+    @Test
+    fun configKeepsHomeOnOneScreen() {
+        val config = exampleConfig(1)
+        val eight = (1..8).map { Tile("app$it", TileType.BUILT_IN_PHOTOS, "App $it") }
+        val more = listOf(Tile("more", TileType.DIALER, "More"))
+        validateConfig(config.copy(apps = eight, moreApps = emptyList()))
+        // The "Ещё" tile takes the 9th slot of the 2x4 grid.
+        assertThrows(IllegalArgumentException::class.java) { validateConfig(config.copy(apps = eight, moreApps = more)) }
+        validateConfig(config.copy(apps = eight.take(7), moreApps = more))
+        assertThrows(IllegalArgumentException::class.java) {
+            validateConfig(config.copy(moreApps = (1..9).map { Tile("m$it", TileType.DIALER, "M $it") }))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            validateConfig(config.copy(contacts = (1..5).map { contact("c$it") }))
+        }
+        assertThrows(IllegalArgumentException::class.java) { validateConfig(config.copy(ui = config.ui.copy(columns = 4))) }
+        // Ids are unique across contacts and every tile list.
+        assertThrows(IllegalArgumentException::class.java) {
+            validateConfig(config.copy(moreApps = listOf(Tile("dima", TileType.DIALER, "Телефон"))))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            validateConfig(config.copy(apps = listOf(Tile("long", TileType.BUILT_IN_PHOTOS, "x".repeat(25)))))
+        }
+    }
+
+    @Test
+    fun contactsNeedDialablePhoneAndShortName() {
+        val config = exampleConfig(1)
+        fun with(contact: Contact) = config.copy(contacts = listOf(contact))
+        assertThrows(IllegalArgumentException::class.java) { validateConfig(with(contact("x").copy(phone = "89161234567"))) }
+        assertThrows(IllegalArgumentException::class.java) { validateConfig(with(contact("x").copy(name = "x".repeat(25)))) }
+        assertEquals("АП", initials("Анна  Петрова"))
+        assertEquals("С", initials("Сын"))
     }
 
     @Test
@@ -237,10 +274,8 @@ class LogicTest {
 
     @Test
     fun feedbackTextAndTelemetryMetaArePrivacySafe() {
-        assertEquals("Звоним…", actionFeedbackText(TileType.CALL_PHONE))
         assertEquals("Открываем…", actionFeedbackText(TileType.LAUNCH_APP))
         assertEquals("Открываем…", actionFeedbackText(TileType.BUILT_IN_PHOTOS))
-        assertEquals("Открываем…", actionFeedbackText(TileType.WHATSAPP_CALL))
         assertNull(actionFeedbackText(TileType.WAIT_FOR_CALL_TOGGLE))
 
         assertEquals("numeric", smsSenderKind("+7 (916) 123-45-67"))
@@ -307,14 +342,6 @@ class LogicTest {
     }
 
     @Test
-    fun confirmationButtonNamesTheContact() {
-        assertEquals("ПОЗВОНИТЬ СЫНУ", callButtonLabel("Позвонить Сыну"))
-        assertEquals("ПОЗВОНИТЬ МАМА", callButtonLabel("Мама"))
-        assertEquals("ПОЗВОНИТЬ ВРАЧУ", callButtonLabel("позвонить: врачу"))
-        assertEquals("ПОЗВОНИТЬ", callButtonLabel("Позвонить"))
-    }
-
-    @Test
     fun cooldownIsSharedBetweenControlsOfOneScreen() {
         val shared = ClickCooldown()
         val first = TremorTouchLogic(UiSettings(), shared)
@@ -332,10 +359,13 @@ class LogicTest {
         assertTrue(first.acceptAlternative(3320))
     }
 
+    private fun contact(id: String) = Contact(id, "Contact", "+79161234567")
+
     private fun exampleConfig(version: Long) = ElderConfig(
         version = version,
-        tiles = listOf(Tile("emergency", TileType.EMERGENCY_DIAL, "Emergency")) +
-            (1..5).map { Tile("photo$it", TileType.BUILT_IN_PHOTOS, "Photo $it") }
+        contacts = listOf(contact("dima")),
+        apps = (1..5).map { Tile("photo$it", TileType.BUILT_IN_PHOTOS, "Photo $it") },
+        moreApps = listOf(Tile("emergency", TileType.EMERGENCY_DIAL, "Emergency"))
     )
 
     private fun sign(payload: ByteArray, key: PrivateKey): String =

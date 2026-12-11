@@ -100,6 +100,10 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     // 2.9.x is the last line that supports compileSdk 34 (2.10 requires compileSdk 35).
     implementation("androidx.work:work-runtime-ktx:2.9.1")
+    // 1.3.x is the last CameraX line that builds with compileSdk 34; used by the built-in magnifier.
+    implementation("androidx.camera:camera-camera2:1.3.4")
+    implementation("androidx.camera:camera-lifecycle:1.3.4")
+    implementation("androidx.camera:camera-view:1.3.4")
     // Pure-Java Ed25519 (lightweight API only); see Ed25519 in Configuration.kt.
     implementation("org.bouncycastle:bcprov-jdk18on:1.78.1")
     testImplementation("junit:junit:4.13.2")

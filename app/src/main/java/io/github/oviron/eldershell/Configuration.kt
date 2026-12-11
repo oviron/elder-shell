@@ -20,10 +20,18 @@ data class ElderConfig(
     val frpAccounts: List<String> = emptyList(),
     val telemetry: TelemetrySettings = TelemetrySettings(),
     val lockTask: LockTaskSettings = LockTaskSettings(),
+    val network: NetworkSettings = NetworkSettings(),
     val antiFraud: AntiFraudSettings = AntiFraudSettings(),
     val ui: UiSettings = UiSettings(),
-    val tiles: List<Tile>
-)
+    /** Favourite people in the card at the top of HOME (like the iOS contacts widget). */
+    val contacts: List<Contact> = emptyList(),
+    /** Large app tiles of HOME. */
+    val apps: List<Tile> = emptyList(),
+    /** Second-level tiles behind the "Ещё" tile (replaces the second home page of a phone). */
+    val moreApps: List<Tile> = emptyList()
+) {
+    val allTiles: List<Tile> get() = apps + moreApps
+}
 
 @Serializable
 data class TelemetrySettings(
@@ -40,6 +48,13 @@ data class LockTaskSettings(
     val screenCaptureDisabled: Boolean = true,
     val screenCaptureUnlockUntilEpochMs: Long = 0
 )
+
+/**
+ * WhatsApp and Telegram calls in Russia need a VPN. A Device Owner can pin a VPN app as always-on, so the
+ * user never sees or switches VPN apps. Lockdown stays off: a dead VPN must not cut cellular data.
+ */
+@Serializable
+data class NetworkSettings(val alwaysOnVpnPackage: String = "")
 
 @Serializable
 data class AntiFraudSettings(
@@ -62,10 +77,28 @@ data class UiSettings(
     val clickCooldownMs: Long = 1500
 )
 
+/** Favourite person: one tap opens a confirmation with a single big cellular "ПОЗВОНИТЬ" button. */
+@Serializable
+data class Contact(
+    val id: String,
+    val name: String,
+    val phone: String,
+    val photoUrl: String = "",
+    val photoSha256: String = "",
+    val colorHex: String = "#2563EB"
+)
+
 @Serializable
 enum class TileType {
-    CALL_PHONE, WHATSAPP_CALL, WHATSAPP_CHAT, TELEGRAM_CALL, TELEGRAM_CHAT,
-    LAUNCH_APP, BUILT_IN_PHOTOS, EMERGENCY_DIAL, WAIT_FOR_CALL_TOGGLE
+    /** Any allowed app by [Tile.packageName]. */
+    LAUNCH_APP,
+    /** The default dialer, whatever its package is on the device. */
+    DIALER,
+    /** The system camera that handles IMAGE_CAPTURE. */
+    CAMERA,
+    /** The app in CATEGORY_APP_CALCULATOR. */
+    CALCULATOR,
+    BUILT_IN_PHOTOS, BUILT_IN_MAGNIFIER, EMERGENCY_DIAL, WAIT_FOR_CALL_TOGGLE
 }
 
 @Serializable
@@ -73,20 +106,22 @@ data class Tile(
     val id: String,
     val type: TileType,
     val label: String,
-    val phone: String = "",
-    val telegramUsername: String = "",
-    val telegramUserId: String = "",
-    val preferDirectCall: Boolean = false,
     val packageName: String = "",
-    val photoUrl: String = "",
-    val photoSha256: String = "",
-    val colorHex: String = "#1B5E20"
+    /** Background of the built-in icon, or of the letter icon while the app is not installed. */
+    val colorHex: String = "#334155"
 )
 
 internal val configJson = Json { ignoreUnknownKeys = true }
 internal val packagePattern = Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+")
 internal val digestPattern = Regex("[0-9a-fA-F]{64}")
 internal val numberPattern = Regex("\\+[1-9][0-9]{6,14}")
+private val idPattern = Regex("[a-zA-Z0-9_-]{1,48}")
+private val colorPattern = Regex("#[0-9a-fA-F]{6}")
+
+/** Tile rows that fit one screen without scrolling at density 504 (UX spec §1). */
+internal const val MAX_GRID_ROWS = 4
+internal const val MAX_CONTACTS = 4
+internal const val LABEL_MAX = 24
 
 internal fun httpsUrl(value: String): URI {
     val uri = URI(value)
@@ -96,8 +131,14 @@ internal fun httpsUrl(value: String): URI {
 
 internal fun validateConfig(config: ElderConfig): ElderConfig {
     require(config.version >= 0)
-    require(config.tiles.size in 6..15 && config.tiles.map(Tile::id).distinct().size == config.tiles.size)
-    require(config.ui.columns in 2..3 && config.tiles.size <= 5 * config.ui.columns)
+    require(config.ui.columns in 2..3)
+    val gridSlots = config.ui.columns * MAX_GRID_ROWS
+    // The "Ещё" folder takes one grid slot when present.
+    require(config.apps.size + (if (config.moreApps.isEmpty()) 0 else 1) <= gridSlots)
+    require(config.moreApps.size <= gridSlots)
+    require(config.contacts.size <= MAX_CONTACTS)
+    val ids = config.contacts.map(Contact::id) + config.allTiles.map(Tile::id)
+    require(ids.distinct().size == ids.size)
     require(config.ui.requireCallConfirmation && config.ui.confirmTimeoutSeconds == 10)
     require(config.ui.tremorMinDurationMs >= 80 && config.ui.tremorMoveSlopDp in 1f..48f)
     require(config.ui.clickCooldownMs in 1500..2000)
@@ -107,26 +148,25 @@ internal fun validateConfig(config: ElderConfig): ElderConfig {
     require(config.telemetry.heartbeatIntervalMinutes in 15..1440)
     require(config.telemetry.authToken.none(Char::isISOControl))
     require(config.lockTask.allowedPackages.all(packagePattern::matches))
-    require(config.tiles.any { it.type == TileType.CALL_PHONE || it.type == TileType.EMERGENCY_DIAL })
+    require(config.network.alwaysOnVpnPackage.isEmpty() || packagePattern.matches(config.network.alwaysOnVpnPackage))
+    // There must always be a way to call somebody: a favourite contact, the dialer or 112.
+    require(config.contacts.isNotEmpty() ||
+        config.allTiles.any { it.type == TileType.DIALER || it.type == TileType.EMERGENCY_DIAL })
     with(config.telemetry) {
         listOf(endpointUrl, configUrl, updateManifestUrl).filter(String::isNotEmpty).forEach(::httpsUrl)
     }
-    config.tiles.forEach { tile ->
-        require(tile.id.matches(Regex("[a-zA-Z0-9_-]{1,48}")) && tile.label.isNotBlank() && tile.label.length <= 60)
-        require(tile.colorHex.matches(Regex("#[0-9a-fA-F]{6}")))
-        if (tile.photoUrl.isNotEmpty()) {
-            httpsUrl(tile.photoUrl)
-            require(digestPattern.matches(tile.photoSha256))
+    config.contacts.forEach { contact ->
+        require(contact.id.matches(idPattern) && contact.name.isNotBlank() && contact.name.length <= LABEL_MAX)
+        require(numberPattern.matches(contact.phone) && contact.colorHex.matches(colorPattern))
+        if (contact.photoUrl.isNotEmpty()) {
+            httpsUrl(contact.photoUrl)
+            require(digestPattern.matches(contact.photoSha256))
         }
-        when (tile.type) {
-            TileType.CALL_PHONE, TileType.WHATSAPP_CALL, TileType.WHATSAPP_CHAT ->
-                require(numberPattern.matches(tile.phone))
-            TileType.TELEGRAM_CALL, TileType.TELEGRAM_CHAT ->
-                require(tile.telegramUsername.matches(Regex("[A-Za-z0-9_]{5,32}")) ||
-                    tile.telegramUserId.matches(Regex("[0-9]{1,19}")))
-            TileType.LAUNCH_APP -> require(packagePattern.matches(tile.packageName))
-            else -> Unit
-        }
+    }
+    config.allTiles.forEach { tile ->
+        require(tile.id.matches(idPattern) && tile.label.isNotBlank() && tile.label.length <= LABEL_MAX)
+        require(tile.colorHex.matches(colorPattern))
+        if (tile.type == TileType.LAUNCH_APP) require(packagePattern.matches(tile.packageName))
     }
     return config
 }
