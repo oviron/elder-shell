@@ -18,14 +18,14 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           validate-wrappers: true
-      - run: sdkmanager 'platforms;android-34' 'build-tools;34.0.0' 'platform-tools'
+      # The runner image ships the SDK, but cmdline-tools are not on PATH.
+      - run: "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-34' 'build-tools;34.0.0' 'platform-tools'
       - run: ./gradlew testDebugUnitTest lintDebug assembleDebug
       - run: |
           bash -n scripts/provision.sh
           bash -n scripts/verify.sh
           scripts/provision.sh --dry-run app/build/outputs/apk/pilot/debug/app-pilot-debug.apk
-          command -v rg
-          if rg -n 'DISALLOW_ADJUST_VOLUME|BLOCK_ACTIVITY_START_IN_TASK|InCallService|AccessibilityService' app/src/main; then
+          if grep -rnE 'DISALLOW_ADJUST_VOLUME|BLOCK_ACTIVITY_START_IN_TASK|InCallService|AccessibilityService' app/src/main; then
             exit 1
           fi
       - uses: actions/upload-artifact@v4
