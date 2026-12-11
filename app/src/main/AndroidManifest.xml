@@ -1,0 +1,96 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-feature android:name="android.hardware.telephony" android:required="false" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <!-- Granted once by `pm grant` at provisioning; only toggles wireless debugging for support sessions. -->
+    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS"
+        xmlns:tools="http://schemas.android.com/tools" tools:ignore="ProtectedPermissions" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.CALL_PHONE" />
+    <uses-permission android:name="android.permission.READ_CONTACTS" />
+    <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <queries>
+        <intent><action android:name="android.provider.Telephony.SMS_DELIVER" /></intent>
+        <intent><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.LAUNCHER" /></intent>
+        <intent><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.HOME" /></intent>
+        <intent><action android:name="android.media.action.IMAGE_CAPTURE" /></intent>
+        <intent><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.APP_CALCULATOR" /></intent>
+        <intent><action android:name="android.intent.action.VIEW" /><category android:name="android.intent.category.BROWSABLE" /><data android:scheme="https" /></intent>
+        <intent><action android:name="android.intent.action.DIAL" /><data android:scheme="tel" /></intent>
+        <package android:name="com.whatsapp" />
+        <package android:name="org.telegram.messenger" />
+        <package android:name="com.google.android.dialer" />
+        <package android:name="com.google.android.permissioncontroller" />
+        <package android:name="com.google.android.providers.media.module" />
+        <package android:name="com.android.intentresolver" />
+        <package android:name="com.google.android.documentsui" />
+        <package android:name="com.android.phone" />
+    </queries>
+    <application android:name=".ElderApplication" android:label="@string/app_name"
+        android:theme="@android:style/Theme.Material.NoActionBar"
+        android:icon="@drawable/ic_elder_home" android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules" android:usesCleartextTraffic="false"
+        android:testOnly="${pilotOnly}" android:supportsRtl="true">
+        <activity android:name=".HomeActivity" android:exported="true" android:directBootAware="true"
+            android:launchMode="singleTask" android:lockTaskMode="if_whitelisted"
+            android:showWhenLocked="true"
+            android:screenOrientation="portrait">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.HOME" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <activity android:name=".IncomingCallOverlayActivity" android:exported="false"
+            android:excludeFromRecents="true" android:showWhenLocked="true" android:turnScreenOn="true" />
+        <activity android:name=".ReadOnlyPhotosActivity" android:exported="false"
+            android:showWhenLocked="true"
+            android:screenOrientation="portrait" />
+        <activity android:name=".MagnifierActivity" android:exported="false"
+            android:showWhenLocked="true"
+            android:screenOrientation="portrait" />
+        <receiver android:name=".dpc.ElderDeviceAdminReceiver" android:exported="true"
+            android:permission="android.permission.BIND_DEVICE_ADMIN" android:directBootAware="true">
+            <meta-data android:name="android.app.device_admin" android:resource="@xml/device_admin" />
+            <intent-filter><action android:name="android.app.action.DEVICE_ADMIN_ENABLED" /></intent-filter>
+        </receiver>
+        <receiver android:name=".BootReceiver" android:exported="false" android:directBootAware="true">
+            <intent-filter>
+                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+        <receiver android:name=".CrashRecoveryReceiver" android:exported="false" android:directBootAware="true" />
+        <receiver android:name=".PolicyRefreshReceiver" android:exported="false" />
+        <receiver android:name=".MaintenanceReceiver" android:exported="false" />
+        <receiver android:name=".InstallResultReceiver" android:exported="false" android:process=":svc" />
+        <provider android:name=".dpc.AdminReleaseProvider" android:authorities="${applicationId}.admin"
+            android:exported="true" android:directBootAware="true" />
+        <service android:name=".ElderNotificationListenerService" android:exported="true"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"
+            android:label="@string/app_name">
+            <intent-filter><action android:name="android.service.notification.NotificationListenerService" /></intent-filter>
+        </service>
+        <service android:name=".ElderCallScreeningService" android:exported="true"
+            android:permission="android.permission.BIND_SCREENING_SERVICE">
+            <intent-filter><action android:name="android.telecom.CallScreeningService" /></intent-filter>
+        </service>
+        <service android:name=".SyncAndTelemetryService" android:exported="false"
+            android:foregroundServiceType="specialUse" android:process=":svc">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Policy synchronization and private heartbeat on a managed device" />
+        </service>
+    </application>
+</manifest>

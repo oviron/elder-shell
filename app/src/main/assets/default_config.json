@@ -1,0 +1,16 @@
+{
+  "version": 0,
+  "ui": {"columns": 2},
+  "contacts": [],
+  "apps": [
+    {"id":"dial","type":"DIALER","label":"Телефон","colorHex":"#16A34A"},
+    {"id":"photos","type":"BUILT_IN_PHOTOS","label":"Фото","colorHex":"#1D4ED8"},
+    {"id":"camera","type":"CAMERA","label":"Камера","colorHex":"#4B5563"},
+    {"id":"magnifier","type":"BUILT_IN_MAGNIFIER","label":"Лупа","colorHex":"#111827"},
+    {"id":"wait","type":"WAIT_FOR_CALL_TOGGLE","label":"Жду звонка","colorHex":"#C2410C"},
+    {"id":"emergency","type":"EMERGENCY_DIAL","label":"SOS 112","colorHex":"#B91C1C"}
+  ],
+  "moreApps": [
+    {"id":"calculator","type":"CALCULATOR","label":"Калькулятор","colorHex":"#374151"}
+  ]
+}

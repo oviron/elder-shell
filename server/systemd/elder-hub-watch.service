@@ -1,0 +1,8 @@
+[Unit]
+Description=elder-hub watchdog: silence alert and event notes
+
+[Service]
+Type=oneshot
+# ELDER_NOTIFY_CMD, ELDER_WATCH_LABEL, ELDER_WATCH_SILENCE_MIN.
+EnvironmentFile=%h/.config/elder-hub/env
+ExecStart=/usr/bin/python3 %h/elder-hub/bin/elder_hub_watch.py
