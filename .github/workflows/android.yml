@@ -19,8 +19,9 @@ jobs:
         with:
           validate-wrappers: true
       # The runner image ships the SDK, but cmdline-tools are not on PATH.
-      - run: "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-34' 'build-tools;34.0.0' 'platform-tools'
+      - run: $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager 'platforms;android-34' 'build-tools;34.0.0' 'platform-tools'
       - run: ./gradlew testDebugUnitTest lintDebug assembleDebug
+      - run: python3 -m py_compile scripts/*.py server/*.py
       - run: |
           bash -n scripts/provision.sh
           bash -n scripts/verify.sh
