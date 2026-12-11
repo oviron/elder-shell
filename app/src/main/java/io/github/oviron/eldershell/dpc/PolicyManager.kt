@@ -35,6 +35,12 @@ internal val managedRestrictions = listOf(
     UserManager.DISALLOW_SYSTEM_ERROR_DIALOGS, UserManager.DISALLOW_USB_FILE_TRANSFER
 )
 
+/**
+ * Lifted only during maintenance: Wi-Fi setup on site, and adding the Google account after Device Owner
+ * enrollment (dpm set-device-owner requires a device without accounts; Play needs one for WebView updates).
+ */
+internal val maintenanceLiftedRestrictions = setOf(UserManager.DISALLOW_CONFIG_WIFI, UserManager.DISALLOW_MODIFY_ACCOUNTS)
+
 /** Restrictions applied by earlier builds that must be actively lifted on upgrade. */
 internal val retiredRestrictions = listOf(UserManager.DISALLOW_INSTALL_APPS)
 
@@ -127,7 +133,7 @@ class PolicyManager(private val context: Context) {
         }
         managedRestrictions.forEach {
             attempt("User restriction") {
-                if (maintenance && it == UserManager.DISALLOW_CONFIG_WIFI) dpm.clearUserRestriction(admin, it)
+                if (maintenance && it in maintenanceLiftedRestrictions) dpm.clearUserRestriction(admin, it)
                 else dpm.addUserRestriction(admin, it)
             }
         }

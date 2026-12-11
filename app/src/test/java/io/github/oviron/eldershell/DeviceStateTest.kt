@@ -10,6 +10,7 @@ import io.github.oviron.eldershell.dpc.PolicyManager
 import io.github.oviron.eldershell.dpc.forbiddenLockTaskPackages
 import io.github.oviron.eldershell.dpc.grantedPermissions
 import io.github.oviron.eldershell.dpc.lockTaskFeatures
+import io.github.oviron.eldershell.dpc.maintenanceLiftedRestrictions
 import io.github.oviron.eldershell.dpc.managedRestrictions
 import io.github.oviron.eldershell.dpc.retiredRestrictions
 import java.security.KeyPairGenerator
@@ -48,6 +49,10 @@ class DeviceStateTest {
         assertTrue(retiredRestrictions.none { it in managedRestrictions })
         assertTrue(Manifest.permission.READ_MEDIA_IMAGES in grantedPermissions)
         assertTrue(Manifest.permission.CALL_PHONE in grantedPermissions)
+        // Maintenance may only open what on-site setup needs; everything lifted must otherwise be enforced.
+        assertTrue(managedRestrictions.containsAll(maintenanceLiftedRestrictions))
+        assertEquals(setOf(UserManager.DISALLOW_CONFIG_WIFI, UserManager.DISALLOW_MODIFY_ACCOUNTS),
+            maintenanceLiftedRestrictions)
     }
 
     @Test
